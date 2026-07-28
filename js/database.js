@@ -284,8 +284,12 @@ function addCategory(category) {
     `);
     stmt.run([category.name, category.icon, category.color, category.type, category.type]);
     stmt.free();
+    // 注意：必须在 saveDatabase() 之前获取 last_insert_rowid()，
+    // 因为 saveDatabase() 内部调用的 db.export() 会重置数据库连接状态，
+    // 导致 last_insert_rowid() 返回 0。
+    const newId = db.exec('SELECT last_insert_rowid()')[0].values[0][0];
     saveDatabase();
-    return db.exec('SELECT last_insert_rowid()')[0].values[0][0];
+    return newId;
 }
 
 /**
@@ -353,8 +357,12 @@ function addTransaction(transaction) {
         time
     ]);
     stmt.free();
+    // 注意：必须在 saveDatabase() 之前获取 last_insert_rowid()，
+    // 因为 saveDatabase() 内部调用的 db.export() 会重置数据库连接状态，
+    // 导致 last_insert_rowid() 返回 0。
+    const newId = db.exec('SELECT last_insert_rowid()')[0].values[0][0];
     saveDatabase();
-    return db.exec('SELECT last_insert_rowid()')[0].values[0][0];
+    return newId;
 }
 
 /**
@@ -592,8 +600,12 @@ function addBudget(budget) {
         budget.type || 'expense'
     ]);
     stmt.free();
+    // 注意：必须在 saveDatabase() 之前获取 last_insert_rowid()，
+    // 因为 saveDatabase() 内部调用的 db.export() 会重置数据库连接状态，
+    // 导致 last_insert_rowid() 返回 0。
+    const newId = db.exec('SELECT last_insert_rowid()')[0].values[0][0];
     saveDatabase();
-    return db.exec('SELECT last_insert_rowid()')[0].values[0][0];
+    return newId;
 }
 
 /**
