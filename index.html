@@ -655,108 +655,7 @@
   </div>
 </div>
 
-<!-- 引入数据库管理模块 -->
-<script src="js/database.js"></script>
 <script>
-  // ===== 数据库初始化 =====
-  let dbReady = false;
-  
-  async function initApp() {
-    try {
-      await window.Database.init();
-      dbReady = true;
-      console.log('✅ 数据库初始化完成');
-      loadInitialData();
-    } catch (err) {
-      console.error('❌ 数据库初始化失败:', err);
-    }
-  }
-  
-  // 加载初始数据到UI
-  function loadInitialData() {
-    try {
-      // 加载分类数据
-      const expenseCategories = window.Database.getCategories('expense');
-      const incomeCategories = window.Database.getCategories('income');
-      
-      // 更新余额显示
-      const balance = window.Database.getCurrentBalance();
-      document.querySelector('.balance-amount').innerHTML = '<span class="currency">¥</span>' + balance.toLocaleString('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
-      
-      // 更新本月收支
-      const currentMonth = window.Database.getCurrentMonth();
-      const monthRange = window.Database.getMonthRange(currentMonth);
-      const summary = window.Database.getSummary(monthRange.startDate, monthRange.endDate);
-      
-      document.querySelector('.balance-meta').innerHTML = 
-        `<span>📉 本月支出 ¥${summary.totalExpense.toLocaleString('zh-CN', {minimumFractionDigits: 2})}</span>` +
-        `<span>📈 本月收入 ¥${summary.totalIncome.toLocaleString('zh-CN', {minimumFractionDigits: 2})}</span>`;
-      
-      console.log('✅ 初始数据加载完成');
-    } catch (err) {
-      console.error('❌ 数据加载失败:', err);
-    }
-  }
-  
-  // 手动记账保存
-  function saveManualTransaction() {
-    if (!dbReady) {
-      alert('数据库未就绪，请刷新页面');
-      return;
-    }
-    
-    const amountInput = document.querySelector('#manualArea .input-group input');
-    const noteInput = document.querySelector('#manualArea .input-group textarea');
-    const activeCategory = document.querySelector('#categoryGrid .category-item.active');
-    const activeType = document.querySelector('#manualTypeScroll .h-chip.active');
-    
-    if (!amountInput.value || parseFloat(amountInput.value) <= 0) {
-      alert('请输入有效金额');
-      return;
-    }
-    
-    if (!activeCategory) {
-      alert('请选择分类');
-      return;
-    }
-    
-    if (!activeType) {
-      alert('请选择类型（支出/收入）');
-      return;
-    }
-    
-    const categoryName = activeCategory.dataset.cat;
-    const categories = window.Database.getCategories();
-    const category = categories.find(c => c.name === categoryName);
-    
-    if (!category) {
-      alert('分类不存在');
-      return;
-    }
-    
-    window.Database.addTransaction({
-      amount: parseFloat(amountInput.value),
-      type: activeType.dataset.type,
-      category_id: category.id,
-      note: noteInput.value || '',
-      record_date: manualSelectedDate ? 
-        `${manualSelectedDate.getFullYear()}-${String(manualSelectedDate.getMonth() + 1).padStart(2, '0')}-${String(manualSelectedDate.getDate()).padStart(2, '0')}` : 
-        window.Database.getCurrentDate()
-    });
-    
-    // 清空输入
-    amountInput.value = '';
-    noteInput.value = '';
-    
-    // 更新UI
-    loadInitialData();
-    
-    const btn = document.querySelector('#manualArea .confirm-btn');
-    btn.textContent = '✅ 已记账';
-    btn.style.background = '#34c759';
-    setTimeout(() => {btn.textContent = '✅ 确认记账'; btn.style.background = ''}, 1200);
-  }
-  
   // ===== SWIPE (CSS scroll-snap based) =====
   const wrapper2=document.getElementById('pagesWrapper'), dots2=document.querySelectorAll('.dot');
   const toggleContainer=document.getElementById('modeToggleContainer');
@@ -851,13 +750,10 @@
     setTimeout(()=>{btn.textContent='✅ 确认入账';btn.style.background='';resetAI()},1200);
   }
   function manualConfirm(){
-    saveManualTransaction();
+    const btn=document.querySelector('#manualArea .confirm-btn');
+    btn.textContent='✅ 已记账';btn.style.background='#34c759';
+    setTimeout(()=>{btn.textContent='✅ 确认记账';btn.style.background=''},1200);
   }
-  
-  // 页面加载完成后初始化数据库
-  document.addEventListener('DOMContentLoaded', function() {
-    initApp();
-  });
 
   // ===== AI DATE PICKER (calendar) =====
   let aiSelectedDate=new Date();
