@@ -1,0 +1,11 @@
+{
+  "appId": "com.noteapp.app",
+  "appName": "记一笔",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}

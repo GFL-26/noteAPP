@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">记一笔</string>
+    <string name="title_activity_main">记一笔</string>
+    <string name="package_name">com.noteapp.app</string>
+    <string name="custom_url_scheme">com.noteapp.app</string>
+</resources>

@@ -1,0 +1,1341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>记一笔 · AI 记账</title>
+<style>
+  *, *::before, *::after { margin:0; padding:0; box-sizing:border-box; }
+  :root {
+    --bg: #f5f5f7; --card:#fff; --primary:#4f6ef7; --primary-light:#eef0ff;
+    --primary-dark:#3b56d9; --text:#1d1d1f; --text-secondary:#86868b;
+    --text-tertiary:#aeaeb2; --border:#e5e5ea; --shadow:0 2px 16px rgba(0,0,0,0.06);
+    --radius:16px; --radius-sm:10px; --radius-full:999px;
+    --green:#34c759; --red:#ff3b30; --orange:#ff9500;
+    --font:-apple-system,'Inter','Noto Sans SC',system-ui,sans-serif;
+    --transition:cubic-bezier(0.32,0.72,0,1);
+  }
+  body {
+    font-family:var(--font); background:#e8e8ed; display:flex;
+    justify-content:center; align-items:center; min-height:100vh;
+    -webkit-font-smoothing:antialiased; padding:16px; user-select:none;
+  }
+  .phone {
+    width:390px; height:844px; background:var(--bg); border-radius:44px;
+    overflow:hidden; position:relative;
+    box-shadow:0 0 0 1px rgba(0,0,0,0.1),0 20px 60px rgba(0,0,0,0.15);
+    display:flex; flex-direction:column;
+  }
+  .header {
+    display:flex; justify-content:space-between; align-items:center;
+    padding:14px 20px 8px; flex-shrink:0;
+  }
+  .header-title { font-size:20px; font-weight:700; color:var(--text); }
+  .header-btn {
+    width:36px; height:36px; border-radius:50%; background:var(--card);
+    border:none; cursor:pointer; display:flex; align-items:center;
+    justify-content:center; font-size:18px; box-shadow:var(--shadow);
+    transition:transform 0.2s;
+  }
+  .header-btn:active { transform:scale(0.9); }
+  .content { flex:1; overflow:hidden; position:relative; }
+  .pages-wrapper {
+    display:flex; height:100%; overflow-x:auto; overflow-y:hidden;
+    scroll-snap-type:x mandatory; -webkit-overflow-scrolling:touch;
+    scroll-behavior:smooth;
+  }
+  .pages-wrapper::-webkit-scrollbar { display:none; }
+  .page {
+    scroll-snap-align:start; min-width:100%; height:100%; overflow-y:auto;
+    padding:10px 20px 20px; flex-shrink:0;
+  }
+  .page::-webkit-scrollbar { display:none; }
+
+  /* Balance */
+  .balance-section {
+    background:linear-gradient(135deg,var(--primary)0%,#7c8df7 100%);
+    border-radius:var(--radius); padding:16px 20px; color:white; margin-bottom:12px;
+    position:relative; overflow:hidden; flex-shrink:0;
+  }
+  .balance-section::after {
+    content:''; position:absolute; top:-40%; right:-20%;
+    width:160px; height:160px; border-radius:50%; background:rgba(255,255,255,0.06);
+  }
+  .balance-label { font-size:12px; opacity:0.8; font-weight:500; }
+  .balance-amount { font-size:30px; font-weight:800; letter-spacing:-1px; margin:2px 0 6px; }
+  .balance-amount .currency { font-size:17px; font-weight:600; }
+  .balance-meta { display:flex; gap:18px; font-size:12px; opacity:0.85; }
+
+  .mode-badge {
+    display:inline-flex; align-items:center; gap:4px; padding:4px 12px;
+    border-radius:var(--radius-full); font-size:12px; font-weight:600; margin-bottom:8px;
+  }
+  .mode-badge.manual { background:var(--primary-light); color:var(--primary); }
+  .mode-badge.ai { background:#f0fdf4; color:#16a34a; }
+
+  .category-section { margin-bottom:10px; }
+  .section-label { font-size:12px; font-weight:600; color:var(--text-secondary); margin-bottom:6px; }
+  .category-grid { display:grid; grid-template-columns:repeat(5,1fr); gap:6px; }
+  .category-item {
+    display:flex; flex-direction:column; align-items:center; gap:3px;
+    padding:7px 2px; border-radius:var(--radius-sm); background:var(--card);
+    border:1.5px solid transparent; cursor:pointer; transition:all 0.2s;
+    font-size:10px; color:var(--text-secondary); font-weight:500;
+  }
+  .category-item .icon { width:30px; height:30px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:15px; }
+  .category-item.active { border-color:var(--primary); background:var(--primary-light); }
+  .category-item.active .icon { background:var(--primary)!important; color:white!important; }
+  .category-item.active span { color:var(--primary); font-weight:600; }
+
+  .input-group {
+    background:var(--card); border-radius:var(--radius-sm); padding:0 12px;
+    margin-bottom:8px; display:flex; align-items:center;
+    border:1.5px solid var(--border); transition:border-color 0.2s;
+  }
+  .input-group:focus-within { border-color:var(--primary); }
+  .input-group .prefix { font-size:17px; font-weight:700; color:var(--text-secondary); margin-right:6px; padding:10px 0; }
+  .input-group input, .input-group textarea {
+    flex:1; border:none; outline:none; font-size:15px; font-family:var(--font);
+    background:transparent; color:var(--text); padding:10px 0; resize:none;
+  }
+  .input-group textarea { min-height:36px; }
+
+  .h-scroll { display:flex; gap:8px; overflow-x:auto; padding:4px 0 8px; -webkit-overflow-scrolling:touch; scrollbar-width:none; }
+  .h-scroll::-webkit-scrollbar { display:none; }
+  .h-chip {
+    padding:7px 14px; border-radius:var(--radius-full); background:var(--card);
+    border:1.5px solid var(--border); cursor:pointer; font-size:13px;
+    font-weight:500; font-family:var(--font); color:var(--text-secondary);
+    white-space:nowrap; transition:all 0.2s; flex-shrink:0;
+  }
+  .h-chip:active { transform:scale(0.95); }
+  .h-chip.active { background:var(--primary); color:white; border-color:var(--primary); }
+
+  .confirm-btn {
+    width:100%; padding:12px; border:none; border-radius:var(--radius-sm);
+    background:var(--primary); color:white; font-size:15px; font-weight:600;
+    cursor:pointer; font-family:var(--font); transition:all 0.2s;
+  }
+  .confirm-btn:active { transform:scale(0.98); background:var(--primary-dark); }
+
+  .date-single-btn {
+    width:100%; padding:10px 14px; border-radius:var(--radius-sm);
+    border:1.5px solid var(--border); background:var(--card); cursor:pointer;
+    font-size:14px; font-weight:500; font-family:var(--font); color:var(--text);
+    display:flex; align-items:center; gap:6px; transition:border-color 0.2s;
+  }
+  .date-single-btn:active { border-color:var(--primary); }
+
+  /* ===== MANUAL MODE ===== */
+  #manualArea { display:block; }
+
+  /* ===== AI MODE ===== */
+  #aiArea { display:none; height:100%; flex-direction:column; }
+
+  .ai-top-spacer { flex:1; min-height:8px; }
+
+  /* AI Result card - at top */
+  .ai-result-card {
+    background:var(--primary-light); border-radius:var(--radius-sm);
+    padding:14px; display:none; flex-shrink:0;
+  }
+  .ai-result-grid { display:flex; flex-direction:column; gap:6px; }
+  .ai-result-row {
+    display:flex; align-items:center; gap:8px;
+  }
+  .ai-result-row .label {
+    font-size:11px; color:var(--text-secondary); font-weight:600;
+    width:36px; flex-shrink:0;
+  }
+  .ai-result-row .value {
+    flex:1; font-size:15px; font-weight:600; color:var(--text);
+    padding:6px 8px; background:white; border-radius:6px;
+    display:flex; align-items:center; gap:4px;
+  }
+  .ai-result-row .value[contenteditable] {
+    cursor:text; border:1px solid transparent; outline:none;
+  }
+  .ai-result-row .value[contenteditable]:focus {
+    border-color:var(--primary);
+  }
+  .ai-result-row .value .sub { font-size:11px; font-weight:400; color:var(--text-tertiary); }
+
+  .ai-date-picker {
+    flex:1; font-size:15px; font-weight:600; color:var(--text);
+    padding:6px 8px; background:white; border-radius:6px; border:1px solid transparent;
+    cursor:pointer; display:flex; align-items:center; gap:4px;
+    transition:border-color 0.2s;
+  }
+  .ai-date-picker:active { border-color:var(--primary); }
+
+  .ai-type-chips { display:flex; gap:6px; }
+  .ai-type-chip {
+    padding:6px 12px; border-radius:var(--radius-full); font-size:12px; font-weight:600;
+    border:1.5px solid var(--border); cursor:pointer; transition:all 0.2s; font-family:var(--font);
+  }
+  .ai-type-chip.active.expense { background:var(--red); color:white; border-color:var(--red); }
+  .ai-type-chip.active.income { background:var(--green); color:white; border-color:var(--green); }
+  .ai-type-chip:not(.active) { background:var(--card); color:var(--text-secondary); }
+
+  /* Bottom buttons - stacked from bottom */
+  .ai-bottom-buttons {
+    display:flex; flex-direction:column; gap:8px; padding-top:10px; flex-shrink:0;
+  }
+
+  .voice-btn-wx {
+    width:100%; padding:15px; border-radius:var(--radius-sm);
+    border:1.5px solid var(--border); background:var(--card); cursor:pointer;
+    font-size:16px; font-weight:600; font-family:var(--font); color:var(--text);
+    display:flex; align-items:center; justify-content:center; gap:8px;
+    transition:all 0.2s; user-select:none;
+  }
+  .voice-btn-wx:active, .voice-btn-wx.pressed {
+    background:var(--primary); color:white; border-color:var(--primary);
+  }
+  .voice-btn-wx .icon { font-size:22px; }
+  .voice-hint { font-size:11px; color:var(--text-tertiary); font-weight:500; text-align:center; padding:2px 0; }
+
+  .ai-sub-btn {
+    width:100%; padding:12px; border:none; border-radius:var(--radius-sm);
+    background:transparent; color:var(--text-secondary); font-size:14px; font-weight:500;
+    cursor:pointer; font-family:var(--font); transition:all 0.2s;
+  }
+  .ai-sub-btn:active { background:var(--border); }
+
+  .action-row {
+    display:flex; gap:8px;
+  }
+  .action-row .confirm-btn { flex:1; }
+  .cancel-btn { flex:1; background:var(--border); color:var(--text-secondary); }
+  .cancel-btn:active { background:var(--text-tertiary); transform:scale(0.98); }
+
+  /* Mode toggle - 右下角 */
+  .mode-toggle-container { position:absolute; bottom:18px; right:18px; z-index:10; }
+  .mode-toggle {
+    display:flex; align-items:center; gap:5px; padding:9px 16px;
+    border-radius:var(--radius-full); border:none;
+    background:var(--card); box-shadow:0 4px 16px rgba(0,0,0,0.1);
+    cursor:pointer; font-size:13px; font-weight:600; font-family:var(--font);
+    color:var(--text); transition:all 0.3s;
+  }
+  .mode-toggle:active { transform:scale(0.95); }
+  .mode-toggle.ai-mode { background:#16a34a; color:white; }
+  .mode-toggle.manual-mode { background:var(--primary); color:white; }
+
+  /* ===== PAGE 2: Records ===== */
+  .date-nav { display:flex; align-items:center; justify-content:space-between; padding:6px 0 10px; }
+  .date-nav-btn { width:36px; height:36px; border-radius:50%; border:none; background:transparent; cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:20px; color:var(--text); }
+  .date-nav-btn:active { background:var(--border); }
+  .date-nav-text { font-size:16px; font-weight:600; color:var(--text); cursor:pointer; padding:6px 12px; border-radius:var(--radius-sm); transition:background 0.2s; }
+  .date-nav-text:active { background:var(--border); }
+
+  .daily-summary { display:flex; justify-content:space-between; padding:8px 0; font-size:13px; color:var(--text-secondary); border-bottom:1px solid var(--border); margin-bottom:8px; }
+  .daily-summary .expense { color:var(--red); font-weight:600; }
+
+  .record-compact { display:flex; align-items:center; gap:10px; padding:9px 0; }
+  .timeline-dot { width:10px; height:10px; border-radius:50%; flex-shrink:0; position:relative; z-index:1; }
+  .timeline-line { position:relative; padding-left:18px; }
+  .timeline-line::before {
+    content:''; position:absolute; left:4px; top:10px; bottom:-10px; width:2px;
+    background:var(--border); border-radius:1px;
+  }
+  .timeline-line:last-child::before { display:none; }
+  .record-cat { font-size:14px; font-weight:600; color:var(--text); }
+  .record-note2 { font-size:11px; color:var(--text-tertiary); }
+  .record-amt { font-size:14px; font-weight:700; }
+  .record-amt.expense { color:var(--red); }
+  .record-amt.income { color:var(--green); }
+  .record-time2 { font-size:12px; color:var(--text-secondary); font-weight:500; white-space:nowrap; }
+
+  /* ===== PAGE 3: Stats ===== */
+  .stats-summary { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:12px; }
+  .stats-card { background:var(--card); border-radius:var(--radius-sm); padding:12px 14px; }
+  .stats-card .label { font-size:12px; color:var(--text-tertiary); font-weight:500; }
+  .stats-card .value { font-size:20px; font-weight:700; margin-top:3px; }
+  .stats-card .value.expense { color:var(--red); }
+  .stats-card .value.income { color:var(--green); }
+  .stats-card .sub { font-size:11px; color:var(--text-secondary); margin-top:2px; }
+  .chart-section { margin-bottom:12px; }
+  .chart-title { font-size:14px; font-weight:600; color:var(--text); margin-bottom:8px; }
+  .donut-container { display:flex; align-items:center; gap:14px; background:var(--card); border-radius:var(--radius-sm); padding:12px; }
+  .donut-chart { width:105px; height:105px; flex-shrink:0; position:relative; }
+  .donut-chart canvas { width:100%; height:100%; }
+  .donut-center { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); text-align:center; }
+  .donut-center .total { font-size:14px; font-weight:700; color:var(--text); }
+  .donut-center .label { font-size:9px; color:var(--text-tertiary); }
+  .donut-legend { flex:1; display:flex; flex-direction:column; gap:4px; }
+  .legend-item { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--text-secondary); }
+  .legend-dot { width:7px; height:7px; border-radius:50%; flex-shrink:0; }
+  .legend-item .amt { margin-left:auto; font-weight:600; color:var(--text); font-size:11px; }
+  .trend-chart { background:var(--card); border-radius:var(--radius-sm); padding:10px; height:130px; position:relative; }
+  .trend-chart canvas { width:100%; height:100%; }
+  .breakdown-item { display:flex; align-items:center; gap:8px; padding:6px 0; }
+  .breakdown-bar-wrap { flex:1; height:5px; background:var(--border); border-radius:3px; overflow:hidden; }
+  .breakdown-bar { height:100%; border-radius:3px; transition:width 0.6s var(--transition); }
+
+  /* Page 2 specific */
+  .week-mini { background:var(--card); border-radius:var(--radius-sm); padding:12px; margin-bottom:12px; }
+  .week-mini canvas { width:100%; height:72px; display:block; }
+  .week-labels { display:flex; justify-content:space-between; font-size:10px; color:var(--text-tertiary); margin-top:4px; padding:0 4px; }
+
+  .daily-compare { display:flex; align-items:baseline; gap:8px; padding:8px 0 10px; }
+  .daily-total { font-size:22px; font-weight:700; color:var(--text); }
+  .daily-count { font-size:12px; color:var(--text-tertiary); }
+  .daily-diff { font-size:12px; font-weight:600; padding:2px 8px; border-radius:var(--radius-full); }
+  .daily-diff.up { color:var(--red); background:#ffe8e6; }
+  .daily-diff.down { color:var(--green); background:#e8f8ed; }
+  .daily-diff.flat { color:var(--text-tertiary); background:var(--border); }
+
+  .cat-mini-wrap { background:var(--card); border-radius:var(--radius-sm); padding:12px; margin-top:8px; }
+  .cat-mini-item { display:flex; align-items:center; gap:8px; padding:5px 0; }
+  .cat-mini-dot { width:8px; height:8px; border-radius:50%; flex-shrink:0; }
+  .cat-mini-name { font-size:12px; color:var(--text-secondary); width:32px; flex-shrink:0; }
+  .cat-mini-bar-wrap { flex:1; height:4px; background:var(--border); border-radius:2px; overflow:hidden; }
+  .cat-mini-bar { height:100%; border-radius:2px; transition:width 0.6s var(--transition); }
+  .cat-mini-amt { font-size:11px; font-weight:600; color:var(--text-secondary); width:48px; text-align:right; }
+
+  .section-divider { height:1px; background:var(--border); margin:10px 0; }
+  .breakdown-name { font-size:12px; color:var(--text-secondary); width:40px; }
+  .breakdown-pct { font-size:12px; font-weight:600; color:var(--text); width:30px; text-align:right; }
+
+  /* ===== SETTINGS ===== */
+  .settings-overlay {
+    position:absolute; inset:0; background:var(--bg); z-index:50;
+    transform:translateX(100%); transition:transform 0.4s var(--transition);
+    display:flex; flex-direction:column;
+  }
+  .settings-overlay.open { transform:translateX(0); }
+  .settings-header { display:flex; align-items:center; gap:12px; padding:52px 20px 12px; flex-shrink:0; }
+  .settings-back { width:36px; height:36px; border-radius:50%; border:none; background:var(--card); cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:18px; color:var(--text); box-shadow:var(--shadow); }
+  .settings-title { font-size:20px; font-weight:700; }
+  .settings-body { flex:1; overflow-y:auto; padding:4px 20px 20px; }
+  .settings-group { background:var(--card); border-radius:var(--radius-sm); margin-bottom:14px; overflow:hidden; }
+  .settings-group-title { padding:12px 14px 4px; font-size:12px; font-weight:600; color:var(--text-tertiary); text-transform:uppercase; letter-spacing:0.5px; }
+  .settings-item { display:flex; align-items:center; justify-content:space-between; padding:12px 14px; border-bottom:1px solid var(--border); }
+  .settings-item:last-child { border-bottom:none; }
+  .settings-item-left { display:flex; align-items:center; gap:10px; }
+  .settings-item-icon { width:30px; height:30px; border-radius:8px; display:flex; align-items:center; justify-content:center; font-size:15px; }
+  .settings-item-label { font-size:14px; font-weight:500; color:var(--text); }
+  .settings-item-desc { font-size:11px; color:var(--text-tertiary); margin-top:1px; }
+  .toggle-switch { width:46px; height:26px; border-radius:13px; background:#e5e5ea; cursor:pointer; position:relative; transition:background 0.3s; border:none; flex-shrink:0; }
+  .toggle-switch.on { background:var(--primary); }
+  .toggle-switch .thumb { width:22px; height:22px; border-radius:50%; background:white; position:absolute; top:2px; left:2px; transition:transform 0.3s var(--transition); box-shadow:0 1px 3px rgba(0,0,0,0.15); }
+  .toggle-switch.on .thumb { transform:translateX(20px); }
+  .theme-options { display:flex; gap:8px; padding:10px 14px; }
+  .theme-option { flex:1; height:54px; border-radius:var(--radius-sm); border:2px solid var(--border); cursor:pointer; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px; font-size:11px; font-weight:600; color:var(--text-secondary); transition:all 0.2s; background:var(--card); }
+  .theme-option.active { border-color:var(--primary); color:var(--primary); }
+  .theme-option .preview { width:22px; height:22px; border-radius:50%; border:1px solid var(--border); }
+
+  .api-key-input { width:100%; padding:10px 14px; border:1.5px solid var(--border); border-radius:var(--radius-sm); font-size:14px; font-family:var(--font); outline:none; background:var(--card); color:var(--text); transition:all 0.3s; }
+  .api-key-input:focus { border-color:var(--primary); }
+  .api-key-input:disabled { background:var(--bg); color:var(--text-tertiary); border-color:var(--border); cursor:not-allowed; }
+  select:disabled { opacity:0.5; cursor:not-allowed; }
+
+  body.dark, body.dark .phone { --bg:#1c1c1e; --card:#2c2c2e; --text:#f5f5f7; --text-secondary:#98989d; --text-tertiary:#636366; --border:#38383a; --shadow:0 2px 16px rgba(0,0,0,0.3); --primary-light:#2a2a5c; }
+  body.dark .phone { box-shadow:0 0 0 1px rgba(255,255,255,0.08),0 20px 60px rgba(0,0,0,0.4); }
+
+  @media (max-width:420px) { body{padding:0} .phone{width:100%;height:100vh;border-radius:0;box-shadow:none} }
+
+  /* ===== 阶段三：Vosk 模型加载遮罩 ===== */
+  .voice-loading-overlay {
+    position:absolute; inset:0; background:rgba(0,0,0,0.55);
+    z-index:200; display:none; align-items:center; justify-content:center;
+    flex-direction:column; gap:14px; color:white; backdrop-filter:blur(6px);
+  }
+  .voice-loading-overlay.show { display:flex; }
+  .voice-loading-overlay .spinner {
+    width:42px; height:42px; border-radius:50%;
+    border:3px solid rgba(255,255,255,0.25); border-top-color:white;
+    animation:voiceSpin 0.9s linear infinite;
+  }
+  .voice-loading-overlay .title { font-size:15px; font-weight:600; }
+  .voice-loading-overlay .sub { font-size:12px; opacity:0.8; max-width:280px; text-align:center; line-height:1.5; }
+  @keyframes voiceSpin { from{transform:rotate(0)} to{transform:rotate(360deg)} }
+
+  /* 录音中浮动指示器（顶部脉冲圆点） */
+  .voice-pulse {
+    position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
+    width:120px; height:120px; border-radius:50%;
+    background:rgba(255,59,48,0.18); display:none; align-items:center; justify-content:center;
+    flex-direction:column; gap:4px; z-index:60; color:var(--red); pointer-events:none;
+  }
+  .voice-pulse.show { display:flex; animation:voicePulseAnim 1.2s ease-in-out infinite; }
+  .voice-pulse .dot { width:14px; height:14px; border-radius:50%; background:var(--red); box-shadow:0 0 0 6px rgba(255,59,48,0.18); }
+  .voice-pulse .label { font-size:13px; font-weight:600; color:var(--red); }
+  @keyframes voicePulseAnim {
+    0%,100% { transform:translate(-50%,-50%) scale(1); }
+    50%     { transform:translate(-50%,-50%) scale(1.08); }
+  }
+  .voice-partial {
+    position:absolute; bottom:200px; left:20px; right:20px;
+    background:var(--card); border-radius:var(--radius-sm); padding:10px 14px;
+    font-size:14px; color:var(--text); box-shadow:var(--shadow); display:none; z-index:60;
+    border-left:3px solid var(--primary);
+  }
+  .voice-partial.show { display:block; }
+
+  /* ===== 模型下载进度条遮罩（应用启动时显示） =====
+     阶段五：SenseVoice 模型下载 UI
+     - 使用 position:fixed 确保在 Capacitor WebView 中也能全屏覆盖
+     - 在应用启动时显示，避免用户在使用语音功能时才发现需要下载
+     - 显示下载进度、文件大小、当前状态等信息
+     - 支持失败重试与跳过（先用手动记账）
+  */
+  .model-download-overlay {
+    position:fixed; top:0; left:0; width:100vw; height:100vh;
+    background:linear-gradient(135deg,#4f6ef7 0%,#7c8df7 100%);
+    z-index:9999; display:none; align-items:center; justify-content:center;
+    flex-direction:column; gap:18px; color:white; padding:30px;
+  }
+  .model-download-overlay.show { display:flex; }
+  .model-download-overlay .app-logo {
+    width:80px; height:80px; border-radius:20px; background:rgba(255,255,255,0.18);
+    display:flex; align-items:center; justify-content:center; font-size:42px;
+    box-shadow:0 8px 24px rgba(0,0,0,0.2);
+  }
+  .model-download-overlay .app-title { font-size:22px; font-weight:700; }
+  .model-download-overlay .app-subtitle { font-size:13px; opacity:0.85; margin-top:-12px; }
+  .model-download-overlay .progress-wrap {
+    width:100%; max-width:320px; display:flex; flex-direction:column; gap:8px;
+  }
+  .model-download-overlay .progress-bar {
+    width:100%; height:8px; background:rgba(255,255,255,0.25); border-radius:4px; overflow:hidden;
+  }
+  .model-download-overlay .progress-fill {
+    height:100%; background:white; border-radius:4px;
+    transition:width 0.3s var(--transition); width:0%;
+  }
+  .model-download-overlay .progress-info {
+    display:flex; justify-content:space-between; font-size:12px; opacity:0.9;
+  }
+  .model-download-overlay .status-text {
+    font-size:13px; opacity:0.95; text-align:center; max-width:320px; line-height:1.5;
+  }
+  .model-download-overlay .file-info {
+    font-size:11px; opacity:0.7; text-align:center;
+  }
+  .model-download-overlay .retry-btn {
+    margin-top:8px; padding:10px 24px; border:none; border-radius:var(--radius-full);
+    background:white; color:var(--primary); font-size:14px; font-weight:600;
+    cursor:pointer; font-family:var(--font); display:none;
+  }
+  .model-download-overlay .retry-btn.show { display:block; }
+  .model-download-overlay .retry-btn:active { transform:scale(0.96); }
+  .model-download-overlay .skip-btn {
+    margin-top:4px; padding:8px 20px; border:1px solid rgba(255,255,255,0.4); border-radius:var(--radius-full);
+    background:transparent; color:white; font-size:12px; font-weight:500;
+    cursor:pointer; font-family:var(--font);
+  }
+  .model-download-overlay .skip-btn:active { transform:scale(0.96); }
+</style>
+</head>
+<body>
+
+<div class="phone" id="app">
+  <div class="header">
+    <span class="header-title">记一笔</span>
+    <div class="header-actions">
+      <button class="header-btn" onclick="toggleSettings()" style="font-size:20px">⚙️</button>
+    </div>
+  </div>
+
+  <div class="content" id="contentArea">
+    <div class="pages-wrapper" id="pagesWrapper">
+
+      <!-- ===== PAGE 1: 记账 ===== -->
+      <div class="page" id="pageHome" style="display:flex;flex-direction:column;padding-bottom:12px">
+        <!-- Balance card - always visible（数值由 renderBalance() 动态填充） -->
+        <div class="balance-section" style="flex-shrink:0">
+          <div class="balance-label">当前余额</div>
+          <div class="balance-amount"><span class="currency">¥</span>0.00</div>
+          <div class="balance-meta">
+            <span>📉 本月支出 ¥0</span>
+            <span>📈 本月收入 ¥0</span>
+          </div>
+        </div>
+
+        <div id="modeBadge" class="mode-badge manual" style="flex-shrink:0">📝 手动记账</div>
+
+        <!-- ===== MANUAL MODE ===== -->
+        <div id="manualArea" style="flex-shrink:0">
+          <!-- Categories -->
+          <div class="category-section">
+            <div class="section-label">选择分类</div>
+            <div class="category-grid" id="categoryGrid">
+              <div class="category-item active" data-cat="餐饮"><div class="icon" style="background:#fff3e0;color:#ff9500">🍜</div><span>餐饮</span></div>
+              <div class="category-item" data-cat="交通"><div class="icon" style="background:#e8f8ed;color:#34c759">🚗</div><span>交通</span></div>
+              <div class="category-item" data-cat="购物"><div class="icon" style="background:#ffe8e6;color:#ff3b30">🛍️</div><span>购物</span></div>
+              <div class="category-item" data-cat="娱乐"><div class="icon" style="background:#f0e6f8;color:#af52de">🎮</div><span>娱乐</span></div>
+              <div class="category-item" data-cat="居住"><div class="icon" style="background:#eef0ff;color:#4f6ef7">🏠</div><span>居住</span></div>
+              <div class="category-item" data-cat="医疗"><div class="icon" style="background:#ffe6eb;color:#ff2d55">💊</div><span>医疗</span></div>
+              <div class="category-item" data-cat="教育"><div class="icon" style="background:#ebeafb;color:#5856d6">📚</div><span>教育</span></div>
+              <div class="category-item" data-cat="社交"><div class="icon" style="background:#ffe6ec;color:#ff6482">🍻</div><span>社交</span></div>
+              <div class="category-item" data-cat="通讯"><div class="icon" style="background:#e4f0ff;color:#007aff">📱</div><span>通讯</span></div>
+              <div class="category-item" data-cat="其他"><div class="icon" style="background:#f2f2f7;color:#8e8e93">📌</div><span>其他</span></div>
+            </div>
+          </div>
+
+          <div class="input-group"><span class="prefix">¥</span><input type="number" placeholder="输入金额" step="0.01"></div>
+          <div class="input-group"><span class="prefix">📝</span><textarea rows="1" placeholder="添加备注（可选）"></textarea></div>
+
+          <!-- Date button (single) -->
+          <div style="margin-bottom:8px">
+            <div class="section-label">日期</div>
+            <button class="date-single-btn" id="manualDateBtn" onclick="pickManualDate()">📅 今天</button>
+          </div>
+
+          <!-- Type row (独立一行) -->
+          <div style="margin-bottom:4px">
+            <div class="section-label">类型</div>
+            <div class="h-scroll" id="manualTypeScroll" style="padding-bottom:4px">
+              <div class="h-chip active" data-type="expense">💸 支出</div>
+              <div class="h-chip" data-type="income">💰 收入</div>
+            </div>
+          </div>
+
+          <button class="confirm-btn" onclick="manualConfirm()">✅ 确认记账</button>
+        </div>
+
+        <!-- ===== AI MODE ===== -->
+        <div id="aiArea">
+          <!-- AI Result - at the top（默认隐藏，识别成功后填充实际数据） -->
+          <div class="ai-result-card" id="aiResult">
+            <div class="section-label" style="margin-bottom:6px;color:var(--primary)">🤖 AI 识别结果</div>
+            <div class="ai-result-grid">
+              <div class="ai-result-row">
+                <span class="label">金额</span>
+                <div class="value" contenteditable="true" id="aiAmount">¥0.00</div>
+              </div>
+              <div class="ai-result-row">
+                <span class="label">分类</span>
+                <div class="value" contenteditable="true" id="aiCategory">—</div>
+              </div>
+              <div class="ai-result-row">
+                <span class="label">备注</span>
+                <div class="value" contenteditable="true" id="aiNote">—</div>
+              </div>
+              <!-- Date row (独立一行) -->
+              <div class="ai-result-row">
+                <span class="label">日期</span>
+                <div class="ai-date-picker" id="aiDatePicker" onclick="pickAIDate()">📅 请选择日期</div>
+              </div>
+              <!-- Type row (独立一行) -->
+              <div class="ai-result-row">
+                <span class="label">类型</span>
+                <div class="ai-type-chips">
+                  <span class="ai-type-chip active expense" data-type="expense" onclick="selectAIType(this)">💸 支出</span>
+                  <span class="ai-type-chip income" data-type="income" onclick="selectAIType(this)">💰 收入</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Spacer to push buttons to bottom -->
+          <div class="ai-top-spacer" id="aiSpacer"></div>
+
+          <!-- Bottom buttons - stacked from bottom -->
+          <div class="ai-bottom-buttons" id="aiBottomButtons">
+            <!-- Voice button - always visible -->
+            <button class="voice-btn-wx" id="wxVoiceBtn"
+              ontouchstart="startVoice(event)" ontouchend="stopVoice(event)"
+              onmousedown="startVoice(event)" onmouseup="stopVoice(event)" onmouseleave="stopVoice(event)">
+              <span class="icon">🎤</span>
+              <span id="voiceLabel">按住 说话</span>
+            </button>
+            <div class="voice-hint" id="voiceHint">按下录音，松开 AI 识别</div>
+
+            <!-- Confirm & Cancel (shown after recognition) -->
+            <div id="aiActions" style="display:none;flex-direction:column;gap:8px;width:100%">
+              <div class="action-row">
+                <button class="confirm-btn" onclick="aiConfirm()">✅ 确认入账</button>
+                <button class="confirm-btn cancel-btn" onclick="resetAI()">❌ 取消</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- ===== PAGE 2: 记录 ===== -->
+      <div class="page" id="pageRecords">
+        <!-- Date nav -->
+        <div class="date-nav">
+          <button class="date-nav-btn" onclick="shiftRecordDate(-1)">‹</button>
+          <span class="date-nav-text" id="recordDateText" onclick="pickRecordDate()">7月28日 周二</span>
+          <button class="date-nav-btn" onclick="shiftRecordDate(1)">›</button>
+        </div>
+
+        <!-- Week mini trend chart -->
+        <div class="week-mini">
+          <div class="section-label" style="margin-bottom:6px">📊 本周支出趋势</div>
+          <canvas id="weekChart" style="width:100%;height:72px;display:block"></canvas>
+          <div class="week-labels" id="weekLabels"></div>
+        </div>
+
+        <!-- Daily summary + comparison -->
+        <div class="daily-compare">
+          <span class="daily-total">¥0</span>
+          <span class="daily-count">0笔</span>
+          <span class="daily-diff flat" id="dailyDiff">— 与昨天持平</span>
+        </div>
+
+        <!-- Timeline records -->
+        <div class="section-label" style="margin-bottom:6px">⏰ 消费时间线</div>
+        <div id="recordTimeline">
+          <!-- 初始空状态，由 renderTimeline() 动态填充 -->
+          <div style="text-align:center;color:var(--text-tertiary);padding:40px 0;font-size:14px">暂无记录</div>
+        </div>
+
+        <div class="section-divider"></div>
+
+        <!-- Category mini breakdown -->
+        <div class="cat-mini-wrap">
+          <div class="section-label" style="margin-bottom:4px">🏷️ 分类分布</div>
+          <div id="catMiniList"></div>
+        </div>
+      </div>
+
+      <!-- ===== PAGE 3: 统计 ===== -->
+      <div class="page" id="pageStats">
+        <div class="date-nav">
+          <button class="date-nav-btn" onclick="shiftStatsDate(-1)">‹</button>
+          <span class="date-nav-text" id="statsDateText" onclick="pickStatsDate()">本月 · 7月</span>
+          <button class="date-nav-btn" onclick="shiftStatsDate(1)">›</button>
+        </div>
+        <div class="stats-summary">
+          <div class="stats-card"><div class="label">总支出</div><div class="value expense" id="statsExpense">¥0</div><div class="sub" id="statsExpenseSub">—</div></div>
+          <div class="stats-card"><div class="label">总收入</div><div class="value income" id="statsIncome">¥0</div><div class="sub" id="statsIncomeSub">—</div></div>
+        </div>
+        <div class="chart-section">
+          <div class="chart-title">支出分类</div>
+          <div class="donut-container">
+            <div class="donut-chart"><canvas id="donutCanvas" width="210" height="210"></canvas><div class="donut-center"><div class="total" id="donutTotal">¥0</div><div class="label">总支出</div></div></div>
+            <div class="donut-legend" id="donutLegend"></div>
+          </div>
+        </div>
+        <div class="chart-section">
+          <div class="chart-title">本月趋势</div>
+          <div class="trend-chart"><canvas id="trendCanvas" width="700" height="280"></canvas></div>
+        </div>
+        <div class="chart-section">
+          <div class="chart-title">分类排行</div>
+          <div id="breakdownList"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mode toggle 右下角（独立于页面，只在首页显示） -->
+    <div class="mode-toggle-container" id="modeToggleContainer">
+      <button class="mode-toggle manual-mode" id="modeToggle" onclick="toggleMode()">
+        <span id="modeIcon">🤖</span>
+        <span id="modeLabel">AI</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- ===== 阶段三：Vosk 模型加载遮罩 ===== -->
+  <div class="voice-loading-overlay" id="voiceLoadingOverlay">
+    <div class="spinner"></div>
+    <div class="title" id="voiceLoadingTitle">正在加载语音模型...</div>
+    <div class="sub" id="voiceLoadingSub">首次加载需要 1~2 秒，请稍候</div>
+  </div>
+  <!-- 录音中脉冲指示器 -->
+  <div class="voice-pulse" id="voicePulse">
+    <div class="dot"></div>
+    <div class="label">录音中</div>
+  </div>
+  <!-- 实时识别结果（partial） -->
+  <div class="voice-partial" id="voicePartial"></div>
+
+  <!-- ===== SETTINGS ===== -->
+  <div class="settings-overlay" id="settingsOverlay">
+    <div class="settings-header">
+      <button class="settings-back" onclick="toggleSettings()">‹</button>
+      <span class="settings-title">设置</span>
+    </div>
+    <div class="settings-body">
+      <div class="settings-group">
+        <div class="settings-group-title">外观</div>
+        <div class="settings-item">
+          <div class="settings-item-left"><div class="settings-item-icon" style="background:#eef0ff;color:#4f6ef7">🌙</div><div><div class="settings-item-label">深色模式</div><div class="settings-item-desc">跟随系统自动切换</div></div></div>
+          <button class="toggle-switch" id="darkModeToggle" onclick="toggleDarkMode()"><div class="thumb"></div></button>
+        </div>
+        <div>
+          <div class="settings-group-title" style="padding-bottom:0">主题配色</div>
+          <div class="theme-options">
+            <div class="theme-option active" onclick="selectTheme(this,'blue')"><div class="preview" style="background:linear-gradient(135deg,#4f6ef7,#7c8df7)"></div>极光蓝</div>
+            <div class="theme-option" onclick="selectTheme(this,'green')"><div class="preview" style="background:linear-gradient(135deg,#34c759,#30d158)"></div>薄荷绿</div>
+            <div class="theme-option" onclick="selectTheme(this,'purple')"><div class="preview" style="background:linear-gradient(135deg,#af52de,#bf5af2)"></div>丁香紫</div>
+          </div>
+        </div>
+      </div>
+      <div class="settings-group">
+        <div class="settings-group-title">AI 配置</div>
+        <!-- 本地/云端切换开关 -->
+        <div class="settings-item">
+          <div class="settings-item-left">
+            <div class="settings-item-icon" style="background:#f0fdf4;color:#16a34a">🤖</div>
+            <div><div class="settings-item-label">运行模式</div><div class="settings-item-desc" id="aiModeDesc">当前使用云端模型</div></div>
+          </div>
+          <button class="toggle-switch" id="aiModeToggle" onclick="toggleAIMode()"><div class="thumb"></div></button>
+        </div>
+        <div class="settings-item" style="flex-direction:column;align-items:stretch;gap:8px">
+          <div style="display:flex;align-items:center;gap:10px"><div class="settings-item-icon" style="background:#f0fdf4;color:#16a34a">🧠</div><div><div class="settings-item-label">模型名称</div><div class="settings-item-desc" id="modelDesc">填写云端模型名称，如 gpt-4o</div></div></div>
+          <input class="api-key-input" id="modelName" type="text" placeholder="gpt-4o / deepseek-chat / ..." value="gpt-4o">
+        </div>
+        <div class="settings-item" style="flex-direction:column;align-items:stretch;gap:8px">
+          <div style="display:flex;align-items:center;gap:10px"><div class="settings-item-icon" style="background:#ffe6eb;color:#ff2d55">🔑</div><div><div class="settings-item-label">API Key</div><div class="settings-item-desc" id="apiKeyDesc">输入 API 密钥</div></div></div>
+          <input class="api-key-input" id="apiKeyInput" type="password" placeholder="sk-...">
+        </div>
+        <div class="settings-item" style="flex-direction:column;align-items:stretch;gap:8px">
+          <div style="display:flex;align-items:center;gap:10px"><div class="settings-item-icon" style="background:#fff3e0;color:#ff9500">🌐</div><div><div class="settings-item-label">API 地址</div><div class="settings-item-desc" id="apiUrlDesc">自定义 API 端点</div></div></div>
+          <input class="api-key-input" id="apiUrlInput" type="text" placeholder="https://api.openai.com/v1" value="http://localhost:11434/v1">
+        </div>
+      </div>
+      <div class="settings-group">
+        <div class="settings-group-title">数据</div>
+        <div class="settings-item"><div class="settings-item-left"><div class="settings-item-icon" style="background:#e4f0ff;color:#007aff">💾</div><div><div class="settings-item-label">导出数据</div><div class="settings-item-desc">导出为 CSV / Excel</div></div></div><span style="font-size:20px;color:var(--text-tertiary);cursor:pointer">›</span></div>
+        <div class="settings-item"><div class="settings-item-left"><div class="settings-item-icon" style="background:#f2f2f7;color:#8e8e93">🗑️</div><div><div class="settings-item-label">清除所有数据</div><div class="settings-item-desc">不可恢复的操作</div></div></div><span style="color:var(--red);font-size:13px;font-weight:500;cursor:pointer">清除</span></div>
+      </div>
+      <div class="settings-group">
+        <div class="settings-group-title">关于</div>
+        <div class="settings-item"><div class="settings-item-left"><div class="settings-item-icon" style="background:#f0e6f8;color:#af52de">📱</div><div><div class="settings-item-label">版本</div><div class="settings-item-desc">当前版本</div></div></div><span style="font-size:13px;color:var(--text-tertiary)">v1.0.0</span></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  // ===== SWIPE (CSS scroll-snap based) =====
+  const wrapper2=document.getElementById('pagesWrapper');
+  const toggleContainer=document.getElementById('modeToggleContainer');
+  function updateDots(){
+    const idx=Math.round(wrapper2.scrollLeft/wrapper2.offsetWidth);
+    // 模式切换按钮只在首页显示
+    toggleContainer.style.display=idx===0?'block':'none';
+  }
+  wrapper2.addEventListener('scroll',updateDots,{passive:true});
+
+  // ===== CATEGORY =====
+  document.querySelectorAll('.category-item').forEach(el=>{el.addEventListener('click',()=>{document.querySelectorAll('.category-item').forEach(c=>c.classList.remove('active'));el.classList.add('active')})});
+
+  // ===== MODE TOGGLE =====
+  let isAI=false;
+  function toggleMode(){
+    isAI=!isAI;
+    const b=document.getElementById('modeBadge'),m=document.getElementById('manualArea'),a=document.getElementById('aiArea'),t=document.getElementById('modeToggle'),ic=document.getElementById('modeIcon'),l=document.getElementById('modeLabel');
+    if(isAI){
+      b.className='mode-badge ai';b.textContent='🤖 AI 记账';m.style.display='none';a.style.display='flex';
+      t.className='mode-toggle manual-mode';ic.textContent='📝';l.textContent='手动';
+    }else{
+      b.className='mode-badge manual';b.textContent='📝 手动记账';m.style.display='block';a.style.display='none';
+      t.className='mode-toggle ai-mode';ic.textContent='🤖';l.textContent='AI';
+    }
+  }
+
+  // ===== MANUAL DATE =====
+  // 注意：pickManualDate 已由 app.js 提供（使用 showDatePicker 带降级处理）
+  // 此处不再重复定义，避免覆盖 app.js 中带 try-catch 降级的版本
+  var manualSelectedDate=new Date();
+
+  // ===== MANUAL CHIPS =====
+  document.querySelectorAll('.h-chip').forEach(chip=>{
+    chip.addEventListener('click',()=>{
+      const p=chip.parentElement;p.querySelectorAll('.h-chip').forEach(c=>c.classList.remove('active'));chip.classList.add('active');
+      if(chip.dataset.date==='custom'){
+        const inp=document.createElement('input');inp.type='date';inp.style.position='absolute';inp.style.opacity='0';
+        document.body.appendChild(inp);inp.showPicker();
+        inp.addEventListener('change',()=>{if(inp.value){const d=new Date(inp.value+'T00:00:00');chip.textContent=`📅 ${d.getMonth()+1}/${d.getDate()}`}document.body.removeChild(inp)});
+      }
+    });
+  });
+
+  // ===== VOICE (WeChat hold) - 阶段三接入 Vosk 离线识别 =====
+  let voicePressed=false;
+
+  /**
+   * 显示/隐藏模型加载遮罩
+   */
+  function showVoiceLoading(title, sub){
+    const ov=document.getElementById('voiceLoadingOverlay');
+    document.getElementById('voiceLoadingTitle').textContent=title||'正在加载语音模型...';
+    document.getElementById('voiceLoadingSub').textContent=sub||'首次加载需要 1~2 秒，请稍候';
+    ov.classList.add('show');
+  }
+  function hideVoiceLoading(){
+    document.getElementById('voiceLoadingOverlay').classList.remove('show');
+  }
+
+  /**
+   * 按下「按住说话」按钮
+   *  1. 首次按下：初始化 SenseVoice（检测模型 -> 加载 sherpa-onnx WASM -> 创建识别器）
+   *  2. 申请麦克风权限 + 启动 AudioContext + 实时识别
+   *
+   * 阶段五：从 Vosk 切换到 SenseVoice（阿里云 FunAudioLLM 开源）
+   *  - 模型在应用启动时已自动下载（如未下载则提示用户）
+   *  - 此处主要做 WASM 引擎加载和识别器初始化
+   */
+  async function startVoice(e){
+    e.preventDefault();
+    if(voicePressed) return;
+    voicePressed=true;
+
+    const btn=document.getElementById('wxVoiceBtn');
+    const label=document.getElementById('voiceLabel');
+    const hint=document.getElementById('voiceHint');
+
+    btn.classList.add('pressed');
+    label.textContent='松开 识别';
+    hint.textContent='🎤 录音中，说出记账内容...';
+
+    // ===== 首次按下：确保语音引擎已就绪（不降级，失败则弹窗） =====
+    if(!window.SenseVoiceService){
+      hint.textContent='❌ 语音服务未加载';
+      voicePressed=false;
+      btn.classList.remove('pressed');
+      label.textContent='按住 说话';
+      // 弹窗提醒用户
+      showVoiceErrorDialog('语音服务未加载，请使用「手动」模式记账', '');
+      return;
+    }
+    if(!window.SenseVoiceService.isReady()){
+      showVoiceLoading('正在加载语音引擎...', '首次加载需要数秒，请稍候');
+      const ok=await window.SenseVoiceService.init(function(status, payload){
+        if(status==='loading'){
+          showVoiceLoading('正在加载语音引擎...', payload||'正在检测可用语音识别引擎...');
+        } else if(status==='ready'){
+          hideVoiceLoading();
+        } else if(status==='error'){
+          hideVoiceLoading();
+          // 引擎不可用，弹窗提醒用户（不再静默降级）
+          showVoiceErrorDialog(payload || '当前设备不支持语音识别，请使用「手动」模式记账', '');
+        }
+      });
+      hideVoiceLoading();
+      if(!ok){
+        voicePressed=false;
+        btn.classList.remove('pressed');
+        label.textContent='按住 说话';
+        // 弹窗提醒：本地/云端都不可用
+        showVoiceErrorDialog(
+          '当前设备无可用语音识别引擎。\n请使用「手动」模式记账，或在「设置」中检查权限与配置。',
+          ''
+        );
+        return;
+      }
+    }
+
+    // ===== 启动录音 =====
+    try{
+      // 显示录音脉冲 + 实时识别区
+      document.getElementById('voicePulse').classList.add('show');
+      document.getElementById('voicePartial').classList.add('show');
+      document.getElementById('voicePartial').textContent='（请说话...）';
+
+      await window.SenseVoiceService.startRecording(function(partialText){
+        // 实时把 partial 文本显示在浮动条上
+        const el=document.getElementById('voicePartial');
+        if(partialText){
+          el.textContent=partialText;
+        } else {
+          el.textContent='（请说话...）';
+        }
+      });
+      hint.textContent='🎤 录音中，说出记账内容...';
+    }catch(err){
+      console.error('[Voice] 启动录音失败:', err);
+      voicePressed=false;
+      btn.classList.remove('pressed');
+      label.textContent='按住 说话';
+      hint.textContent='❌ 录音失败：'+(err&&err.message?err.message:'请检查麦克风权限');
+      document.getElementById('voicePulse').classList.remove('show');
+      document.getElementById('voicePartial').classList.remove('show');
+      // 弹窗提醒用户录音失败原因
+      showVoiceErrorDialog(
+        '录音失败：' + (err&&err.message?err.message:'请检查麦克风权限'),
+        ''
+      );
+    }
+  }
+
+  /**
+   * 松开「按住说话」按钮 - 阶段四完整闭环
+   *  1. 停止录音，获取最终识别文本
+   *  2. 调用 LLM 解析自然语言 → 结构化 JSON
+   *  3. 填充 AI 结果卡（金额/分类/备注/日期/类型）
+   *  4. 显示确认入账按钮
+   */
+  async function stopVoice(e){
+    if(!voicePressed) return;
+    voicePressed=false;
+
+    const btn=document.getElementById('wxVoiceBtn');
+    const label=document.getElementById('voiceLabel');
+    const hint=document.getElementById('voiceHint');
+
+    btn.classList.remove('pressed');
+    label.textContent='按住 说话';
+    hint.textContent='🤖 正在理解...';
+
+    // 关闭录音脉冲
+    document.getElementById('voicePulse').classList.remove('show');
+
+    let text='';
+    try{
+      text=await window.SenseVoiceService.stopRecording();
+    }catch(err){
+      console.error('[Voice] 停止录音失败:', err);
+      hint.textContent='❌ 识别失败：'+(err&&err.message?err.message:'');
+      document.getElementById('voicePartial').classList.remove('show');
+      // 弹窗提醒
+      showVoiceErrorDialog('语音识别失败：'+(err&&err.message?err.message:'未知错误'), '');
+      return;
+    }
+
+    // 关闭实时识别条
+    document.getElementById('voicePartial').classList.remove('show');
+
+    if(!text || !text.trim()){
+      hint.textContent='⚠️ 未识别到内容，请重试';
+      // 弹窗提醒
+      showVoiceErrorDialog('未识别到语音内容，请重试或使用「手动」模式记账', '');
+      return;
+    }
+
+    // ===== 阶段四：调用 LLM 解析语音文本 =====
+    try{
+      const parsed=await window.LLMService.parseTransaction(text);
+
+      // 填充 AI 结果卡片各字段
+      const aiAmount=document.getElementById('aiAmount');
+      const aiCategory=document.getElementById('aiCategory');
+      const aiNote=document.getElementById('aiNote');
+      const aiDatePicker=document.getElementById('aiDatePicker');
+
+      // 金额（两位小数）
+      aiAmount.textContent='¥'+parsed.amount.toFixed(2);
+
+      // 分类（带图标）
+      aiCategory.textContent=getCategoryIcon(parsed.category)+' '+parsed.category;
+
+      // 备注
+      aiNote.textContent=parsed.note || text;
+      aiNote.setAttribute('contenteditable','true');
+
+      // 日期（如果有）
+      if(parsed.date){
+        const d=new Date(parsed.date+'T00:00:00');
+        if(!isNaN(d.getTime())){
+          aiDatePicker.textContent='📅 '+d.getFullYear()+'年'+(d.getMonth()+1)+'月'+d.getDate()+'日';
+          window._aiSelectedDate=d;
+        }
+      }
+
+      // 类型切换
+      document.querySelectorAll('.ai-type-chip').forEach(c=>{
+        c.classList.remove('active','expense','income');
+        if(c.dataset.type===parsed.type){
+          c.classList.add('active',parsed.type);
+        }
+      });
+
+      // 显示结果卡片 + 操作按钮
+      document.getElementById('aiResult').style.display='block';
+      document.getElementById('aiActions').style.display='flex';
+      document.getElementById('aiActions').style.flexDirection='column';
+      document.getElementById('aiActions').style.gap='8px';
+      document.getElementById('aiActions').style.width='100%';
+      document.getElementById('wxVoiceBtn').style.display='none';
+      document.getElementById('voiceHint').textContent='✅ AI 已理解，确认后点击「确认入账」';
+
+    }catch(llmError){
+      console.error('[LLM] 解析失败:', llmError);
+      // LLM 失败时直接弹窗提醒用户（不再静默填充）
+      // 用户可点击「确定」关闭弹窗，并切换到手动模式或检查设置
+      showVoiceErrorDialog(llmError.message || 'AI 解析失败', text);
+      hint.textContent='❌ AI 解析失败，请检查设置后重试';
+    }
+  }
+
+  /**
+   * 语音/AI 解析失败时的统一弹窗提醒
+   * 提供「切换到云端模式」「打开设置」「关闭」三个操作
+   * @param {string} errMsg 错误信息
+   * @param {string} rawText 原始语音识别文本（用于展示）
+   */
+  function showVoiceErrorDialog(errMsg, rawText){
+    // 移除已存在的弹窗
+    const existing=document.getElementById('__voiceErrorDialog');
+    if(existing) existing.parentNode.removeChild(existing);
+
+    const overlay=document.createElement('div');
+    overlay.id='__voiceErrorDialog';
+    overlay.style.cssText='position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:10001;display:flex;align-items:center;justify-content:center;font-family:-apple-system,"Inter","Noto Sans SC",system-ui,sans-serif;';
+
+    const dialog=document.createElement('div');
+    dialog.style.cssText='background:#fff;border-radius:16px;padding:24px;width:88%;max-width:340px;box-shadow:0 8px 32px rgba(0,0,0,0.2);';
+
+    const icon=document.createElement('div');
+    icon.style.cssText='font-size:36px;text-align:center;margin-bottom:8px;';
+    icon.textContent='⚠️';
+
+    const title=document.createElement('div');
+    title.style.cssText='font-size:17px;font-weight:700;color:#1d1d1f;text-align:center;margin-bottom:8px;';
+    title.textContent='AI 解析失败';
+
+    const msg=document.createElement('div');
+    msg.style.cssText='font-size:13px;color:#86868b;text-align:center;line-height:1.5;margin-bottom:8px;word-break:break-word;';
+    msg.textContent=errMsg;
+
+    // 原始识别文本（折叠展示）
+    if(rawText && rawText.trim()){
+      const rawLabel=document.createElement('div');
+      rawLabel.style.cssText='font-size:11px;color:#aeaeb2;margin-top:8px;margin-bottom:4px;';
+      rawLabel.textContent='语音识别结果：';
+      const rawBox=document.createElement('div');
+      rawBox.style.cssText='font-size:12px;color:#1d1d1f;background:#f5f5f7;padding:8px 10px;border-radius:8px;line-height:1.4;max-height:80px;overflow-y:auto;';
+      rawBox.textContent=rawText;
+      dialog.appendChild(icon);
+      dialog.appendChild(title);
+      dialog.appendChild(msg);
+      dialog.appendChild(rawLabel);
+      dialog.appendChild(rawBox);
+    }else{
+      dialog.appendChild(icon);
+      dialog.appendChild(title);
+      dialog.appendChild(msg);
+    }
+
+    // 按钮区
+    const btnRow=document.createElement('div');
+    btnRow.style.cssText='display:flex;flex-direction:column;gap:8px;margin-top:16px;';
+
+    // 「打开设置」按钮
+    const settingBtn=document.createElement('button');
+    settingBtn.textContent='打开设置';
+    settingBtn.style.cssText='padding:11px;border:none;border-radius:10px;background:#4f6ef7;color:#fff;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;';
+    settingBtn.onclick=function(){
+      document.body.removeChild(overlay);
+      // 关闭 AI 结果卡片，重置语音按钮
+      resetAI();
+      // 打开设置页
+      if(typeof toggleSettings==='function') toggleSettings();
+    };
+
+    // 「关闭」按钮
+    const closeBtn=document.createElement('button');
+    closeBtn.textContent='关闭';
+    closeBtn.style.cssText='padding:11px;border:1.5px solid #e5e5ea;border-radius:10px;background:#fff;color:#1d1d1f;font-size:14px;font-weight:500;cursor:pointer;font-family:inherit;';
+    closeBtn.onclick=function(){
+      document.body.removeChild(overlay);
+      // 重置 AI 区域
+      resetAI();
+    };
+
+    btnRow.appendChild(settingBtn);
+    btnRow.appendChild(closeBtn);
+    dialog.appendChild(btnRow);
+    overlay.appendChild(dialog);
+    document.body.appendChild(overlay);
+  }
+
+  /**
+   * 获取分类对应的图标 emoji
+   * @param {string} catName 分类名称
+   * @returns {string} 图标字符
+   */
+  function getCategoryIcon(catName){
+    const iconMap={
+      '餐饮':'🍜','交通':'🚗','购物':'🛍️','娱乐':'🎮',
+      '居住':'🏠','医疗':'💊','教育':'📚','社交':'🍻',
+      '通讯':'📱','工资':'💰','奖金':'🎁','理财':'📈',
+      '其他收入':'💰','其他':'📌'
+    };
+    return iconMap[catName]||'📌';
+  }
+
+  // ===== AI RESULT =====
+  function showAIResult(){
+    document.getElementById('aiResult').style.display='block';
+    document.getElementById('aiActions').style.display='flex';
+    document.getElementById('wxVoiceBtn').style.display='none';
+    document.getElementById('voiceHint').textContent='✅ 识别完成，确认后点击「确认入账」';
+  }
+  function resetAI(){
+    document.getElementById('aiResult').style.display='none';
+    document.getElementById('aiActions').style.display='none';
+    document.getElementById('wxVoiceBtn').style.display='flex';
+    document.getElementById('voiceHint').textContent='按下录音，松开 AI 识别';
+    document.getElementById('voiceLabel').textContent='按住 说话';
+  }
+  /**
+   * 确认入账 - 阶段四：将 AI 解析结果保存到数据库
+   *  1. 从 AI 结果卡读取各字段
+   *  2. 通过分类名称查找 category_id
+   *  3. 调用 Database.addTransaction 保存
+   *  4. 刷新所有页面数据
+   */
+  function aiConfirm(){
+    // 读取 AI 结果卡中的数据
+    const amountText=document.getElementById('aiAmount').textContent.replace('¥','').replace(/,/g,'');
+    const categoryText=document.getElementById('aiCategory').textContent.trim();
+    const noteText=document.getElementById('aiNote').textContent.trim();
+    const dateEl=document.getElementById('aiDatePicker').textContent;
+    const typeEl=document.querySelector('.ai-type-chip.active');
+
+    const amount=parseFloat(amountText);
+    const type=typeEl?typeEl.dataset.type:'expense';
+
+    // 从分类文本中提取分类名（去除图标前缀）
+    const catName=categoryText.replace(/^[^\u4e00-\u9fa5]+/,'').trim();
+
+    // 解析日期
+    let recordDate='';
+    if(window._aiSelectedDate){
+      const d=window._aiSelectedDate;
+      recordDate=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+    }else{
+      // 从 aiDatePicker 文本解析
+      const m=dateEl.match(/(\d{4})年(\d{1,2})月(\d{1,2})日/);
+      if(m){
+        recordDate=m[1]+'-'+String(parseInt(m[2])).padStart(2,'0')+'-'+String(parseInt(m[3])).padStart(2,'0');
+      }else{
+        const now=new Date();
+        recordDate=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');
+      }
+    }
+
+    // 校验金额
+    if(!amount || amount<=0 || isNaN(amount)){
+      alert('请检查金额是否正确');
+      return;
+    }
+
+    // 查找分类 ID
+    const categories=window.Database.getCategories(type);
+    let categoryId=null;
+    for(const cat of categories){
+      if(cat.name===catName){
+        categoryId=cat.id;
+        break;
+      }
+    }
+    // 如果精确匹配失败，尝试模糊匹配
+    if(!categoryId){
+      for(const cat of categories){
+        if(cat.name.includes(catName)||catName.includes(cat.name)){
+          categoryId=cat.id;
+          break;
+        }
+      }
+    }
+    // 还是找不到，用默认分类
+    if(!categoryId && categories.length>0){
+      categoryId=categories[0].id;
+    }
+
+    if(!categoryId){
+      alert('分类未找到，请手动选择');
+      return;
+    }
+
+    // 获取当前时间
+    const now=new Date();
+    const recordTime=String(now.getHours()).padStart(2,'0')+':'+String(now.getMinutes()).padStart(2,'0');
+
+    // 保存到数据库
+    window.Database.addTransaction({
+      amount:amount,
+      type:type,
+      category_id:categoryId,
+      note:noteText,
+      record_date:recordDate,
+      record_time:recordTime
+    });
+
+    // 成功反馈
+    const btn=document.querySelector('.action-row .confirm-btn');
+    btn.textContent='✅ 已入账';
+    btn.style.background='#34c759';
+
+    // 刷新所有页面
+    if(typeof window.renderHome==='function') window.renderHome();
+    if(typeof window.renderRecords==='function') window.renderRecords();
+    if(typeof window.renderStats==='function') window.renderStats();
+
+    setTimeout(()=>{
+      btn.textContent='✅ 确认入账';
+      btn.style.background='';
+      resetAI();
+    },1200);
+  }
+  function manualConfirm(){
+    const btn=document.querySelector('#manualArea .confirm-btn');
+    btn.textContent='✅ 已记账';btn.style.background='#34c759';
+    setTimeout(()=>{btn.textContent='✅ 确认记账';btn.style.background=''},1200);
+  }
+
+  // ===== AI DATE PICKER (calendar) =====
+  // 注意：pickAIDate 和 aiSelectedDate 已由 app.js 提供（使用 showDatePicker 兼容 Android WebView）
+  // 此处不再重复声明 aiSelectedDate，避免与 app.js 中的同名变量冲突
+  // （重复声明会导致整个脚本块解析失败，所有函数变成 undefined）
+
+  // ===== AI TYPE SELECT =====
+  function selectAIType(el){
+    document.querySelectorAll('.ai-type-chip').forEach(c=>c.classList.remove('active','expense','income'));
+    el.classList.add('active',el.dataset.type);
+  }
+
+  // ===== DATE NAV =====
+  // 注意：shiftRecordDate / shiftStatsDate / pickRecordDate / pickStatsDate
+  // 已由 app.js 提供（使用 currentRecordDate / currentStatsMonth 模块变量，并触发 renderRecords/renderStats）
+  // 此处不再重复定义，避免内联版本用局部变量 rdo/sdo 导致状态不同步
+  const weekdays=['周日','周一','周二','周三','周四','周五','周六'];
+
+  // ===== SETTINGS =====
+  function toggleSettings(){document.getElementById('settingsOverlay').classList.toggle('open')}
+  function toggleDarkMode(){document.getElementById('darkModeToggle').classList.toggle('on');document.body.classList.toggle('dark')}
+  function selectTheme(el,t){document.querySelectorAll('.theme-option').forEach(x=>x.classList.remove('active'));el.classList.add('active')}
+
+  // ===== AI MODE TOGGLE（本地/云端） =====
+  // 开关 OFF（灰色）= 本地模式，ON（蓝色）= 云端模式
+  async function toggleAIMode(){
+    const isCloud=document.getElementById('aiModeToggle').classList.toggle('on');
+    const desc=document.getElementById('aiModeDesc');
+    const modelInput=document.getElementById('modelName');
+    const modelDesc=document.getElementById('modelDesc');
+    const apiKey=document.getElementById('apiKeyInput');
+    const apiUrl=document.getElementById('apiUrlInput');
+    const keyDesc=document.getElementById('apiKeyDesc');
+    const urlDesc=document.getElementById('apiUrlDesc');
+
+    // 保存到数据库
+    try{
+      window.Database.setSetting('ai_mode',isCloud?'cloud':'local');
+    }catch(e){/* ignore */}
+
+    if(isCloud){
+      desc.textContent='当前使用云端模型';
+      modelInput.disabled=false; modelInput.placeholder='gpt-4o / deepseek-chat / ...';
+      modelDesc.textContent='填写云端模型名称';
+      apiKey.disabled=false; apiKey.placeholder='sk-...';
+      apiKey.type='password';
+      apiUrl.disabled=false;
+      keyDesc.textContent='输入 API 密钥';
+      urlDesc.textContent='自定义 API 端点';
+
+      // 刷新 LLM 服务配置
+      if(window.LLMService) window.LLMService.refreshConfig();
+    } else {
+      desc.textContent='当前使用本地模型';
+      modelInput.disabled=true; modelInput.placeholder='本地模型'; modelInput.value='';
+      modelDesc.textContent='本地模式使用内置 WebLLM 模型';
+      apiKey.disabled=true; apiKey.value='';
+      apiUrl.disabled=true; apiUrl.value='http://localhost:11434/v1';
+      keyDesc.textContent='本地模型无需 API Key';
+      urlDesc.textContent='本地 Ollama 地址';
+
+      // 触发本地模型预加载
+      if(window.LLMService){
+        desc.textContent='正在加载本地模型...';
+        try{
+          await window.LLMService.initLocalEngine(function(text,progress){
+            desc.textContent=text+' '+Math.round((progress||0)*100)+'%';
+          });
+          desc.textContent='✅ 本地模型已就绪';
+        }catch(e){
+          desc.textContent='⚠️ 本地模型加载失败，将使用降级方案';
+          console.warn('本地模型加载失败:',e);
+        }
+      }
+    }
+  }
+
+  /**
+   * 预加载本地模型（在启动时如果用户选择本地模式则自动加载）
+   */
+  async function preloadLocalModel(){
+    if(!window.LLMService || !window.Database) return;
+    try{
+      const mode=window.Database.getSetting('ai_mode')||'local';
+      const localReady=window.Database.getSetting('llm_local_ready');
+      if(mode==='local' && localReady!=='1'){
+        console.log('[AI] 检测到本地模式，开始预加载模型...');
+        await window.LLMService.initLocalEngine(function(text,progress){
+          console.log('[AI] 模型加载进度:',text,Math.round((progress||0)*100)+'%');
+        });
+        console.log('[AI] 本地模型预加载完成');
+      }
+    }catch(e){
+      console.warn('[AI] 本地模型预加载失败:',e);
+    }
+  }
+  // 启动时根据保存的设置初始化 AI 模式 UI（不触发模型加载）
+  // 模型加载在用户首次使用或主动切换时进行
+  (function initAIModeUI(){
+    try{
+      const savedMode=window.Database.getSetting('ai_mode')||'local';
+      const isCloud=savedMode==='cloud';
+      const toggle=document.getElementById('aiModeToggle');
+      const desc=document.getElementById('aiModeDesc');
+      const modelInput=document.getElementById('modelName');
+      const apiKey=document.getElementById('apiKeyInput');
+      const apiUrl=document.getElementById('apiUrlInput');
+
+      if(isCloud){
+        toggle.classList.add('on');
+        desc.textContent='当前使用云端模型';
+      }else{
+        toggle.classList.remove('on');
+        desc.textContent='当前使用本地模型';
+      }
+
+      // 恢复 API 配置
+      modelInput.value=window.Database.getSetting('llm_model_name')||'';
+      apiKey.value=window.Database.getSetting('llm_api_key')||'';
+      apiUrl.value=window.Database.getSetting('llm_api_endpoint')||'http://localhost:11434/v1';
+    }catch(e){
+      console.warn('[AI] 初始化 AI 模式 UI 失败:',e);
+    }
+  })();
+
+  // ===== 图表绘制函数已移除 =====
+  // 原内联脚本中的 drawWeekChart/drawCatMini/drawDonut/drawTrend 使用了写死的示例数据
+  // （如 dat=[180,95,210,160,280,145,328] 等），导致用户看到的是模拟数据而非真实数据。
+  // 现已统一由 app.js 中的 renderWeekChart/drawDonutChart/drawTrendChart/drawBreakdownChart
+  // 等函数从数据库动态读取数据后渲染，不再需要此处的写死示例。
+</script>
+<script src="js/database.js"></script>
+<!-- 阶段四：LLM 服务抽象层 - 本地/云端双模 AI 解析 -->
+<script src="js/llmService.js"></script>
+<!-- 阶段五：SenseVoice 模型下载管理器 - 从国内镜像下载并缓存到 IndexedDB -->
+<script src="js/ModelManager.js"></script>
+<!-- 阶段五：SenseVoice 语音识别服务 - 基于 sherpa-onnx WASM + SenseVoice 模型，替代 Vosk -->
+<script src="js/SenseVoiceService.js"></script>
+<script src="js/app.js"></script>
+
+<!-- ===== 模型下载进度条遮罩（放在 body 顶层，确保 position:fixed 全屏覆盖） =====
+     阶段五：SenseVoice 模型下载 UI
+     - 应用启动时检测模型是否已下载
+     - 未下载时显示此遮罩，从国内镜像下载模型文件
+     - 下载完成后自动隐藏，进入应用主界面
+     - 使用 position:fixed，不受 .phone 容器影响
+-->
+<div class="model-download-overlay" id="modelDownloadOverlay">
+  <div class="app-logo">🎙️</div>
+  <div class="app-title">记一笔 · AI 记账</div>
+  <div class="app-subtitle">正在准备语音识别引擎</div>
+  <div class="progress-wrap">
+    <div class="progress-bar"><div class="progress-fill" id="modelProgressFill"></div></div>
+    <div class="progress-info">
+      <span id="modelProgressPercent">0%</span>
+      <span id="modelProgressSize">0 MB</span>
+    </div>
+  </div>
+  <div class="status-text" id="modelStatusText">正在检查模型...</div>
+  <div class="file-info" id="modelFileInfo"></div>
+  <button class="retry-btn" id="modelRetryBtn" onclick="startModelDownload()">重试下载</button>
+  <button class="skip-btn" id="modelSkipBtn" onclick="skipModelDownload()">暂不下载，先用手动记账</button>
+</div>
+</body>
+</html>

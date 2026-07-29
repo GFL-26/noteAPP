@@ -18,6 +18,7 @@ let appManualDate = new Date(); // app.js 独立使用，避免与 app.html 的 
  * 2. 应用用户保存的设置（主题、深色模式等）
  * 3. 渲染所有页面
  * 4. 绑定交互事件
+ * 5. 阶段五：检测并下载 SenseVoice 语音模型（如未安装则显示进度条）
  */
 async function initApp() {
   try {
@@ -30,9 +31,40 @@ async function initApp() {
     renderStats();
     bindEvents();
 
+    // 阶段四：后台预加载本地 LLM 模型（不阻塞 UI）
+    preloadLocalModelInBackground();
+
+    // 阶段五：检测 SenseVoice 模型，未安装则显示下载进度条
+    // 不 await，让 UI 先渲染，下载在后台进行
+    checkAndDownloadModelOnStartup();
+
     console.log('[App] 初始化完成');
   } catch (err) {
     console.error('[App] 初始化失败:', err);
+  }
+}
+
+/**
+ * 后台预加载本地 LLM 模型
+ * 不阻塞主流程，加载失败不影响正常使用
+ */
+function preloadLocalModelInBackground() {
+  if (!window.LLMService || !window.Database) return;
+  try {
+    const mode = window.Database.getSetting('ai_mode') || 'local';
+    const localReady = window.Database.getSetting('llm_local_ready');
+    if (mode === 'local' && localReady !== '1') {
+      console.log('[AI] 后台预加载本地模型...');
+      window.LLMService.initLocalEngine((text, progress) => {
+        console.log('[AI] 模型加载中:', text, Math.round((progress || 0) * 100) + '%');
+      }).then(() => {
+        console.log('[AI] 本地模型预加载完成');
+      }).catch((e) => {
+        console.warn('[AI] 本地模型预加载失败:', e.message);
+      });
+    }
+  } catch (e) {
+    console.warn('[AI] 预加载检测失败:', e);
   }
 }
 
@@ -137,31 +169,82 @@ function manualConfirm() {
   submitTransaction();
 }
 
-// 覆盖内联脚本的 pickManualDate，使用独立的 appManualDate 变量
-function pickManualDate() {
+/**
+ * 通用日期选择器（兼容 Capacitor WebView）
+ * 创建隐藏的 <input type="date">，通过 focus+click 触发原生日期选择器
+ * @param {Date} currentDate 当前日期
+ * @param {Function} onConfirm 选择完成后的回调，参数为 Date
+ * @param {string} mode 'date' 或 'month'，选择日期或月份
+ */
+function showDatePicker(currentDate, onConfirm, mode) {
   const inp = document.createElement('input');
-  inp.type = 'date';
-  inp.style.position = 'absolute';
-  inp.style.opacity = '0';
-  const y = appManualDate.getFullYear(),
-        m = String(appManualDate.getMonth() + 1).padStart(2, '0'),
-        d = String(appManualDate.getDate()).padStart(2, '0');
-  inp.value = `${y}-${m}-${d}`;
+  inp.type = (mode === 'month') ? 'month' : 'date';
+  // 关键修复：去掉 pointer-events:none，改为可见但极小的样式
+  // pointer-events:none 会阻止某些 Android WebView 弹出日期选择器
+  inp.style.cssText = 'position:fixed;top:0;left:0;opacity:0.01;width:1px;height:1px;border:none;z-index:9999;';
+  const y = currentDate.getFullYear(),
+        m = String(currentDate.getMonth() + 1).padStart(2, '0'),
+        d = String(currentDate.getDate()).padStart(2, '0');
+  inp.value = (mode === 'month') ? `${y}-${m}` : `${y}-${m}-${d}`;
   document.body.appendChild(inp);
-  inp.showPicker();
+
+  // 标记是否已触发，避免重复处理
+  let handled = false;
+
+  // 尝试多种方式触发日期选择器（兼容不同 WebView）
+  // Android WebView 中 showPicker 可能不可用或抛异常，需多级降级
+  try {
+    if (typeof inp.showPicker === 'function') {
+      inp.showPicker();
+    } else {
+      throw new Error('showPicker not available');
+    }
+  } catch (e) {
+    // 降级方案 1：focus + click
+    try {
+      inp.focus();
+      inp.click();
+    } catch (e2) {
+      // 降级方案 2：使用 setTimeout 延迟触发
+      setTimeout(function() {
+        try { inp.focus(); inp.click(); } catch(e3) {}
+      }, 100);
+    }
+  }
+
   inp.addEventListener('change', () => {
+    if (handled) return;
+    handled = true;
     if (inp.value) {
-      const dt = new Date(inp.value + 'T00:00:00');
-      appManualDate = dt;
-      const today = new Date();
-      if (dt.toDateString() === today.toDateString()) {
-        document.getElementById('manualDateBtn').textContent = '📅 今天';
-      } else {
-        document.getElementById('manualDateBtn').textContent = `📅 ${dt.getFullYear()}年${dt.getMonth()+1}月${dt.getDate()}日`;
+      const dt = new Date(inp.value + (mode === 'month' ? '-01' : 'T00:00:00'));
+      if (!isNaN(dt.getTime())) {
+        onConfirm(dt);
       }
     }
-    document.body.removeChild(inp);
+    if (inp.parentNode) document.body.removeChild(inp);
   });
+
+  // 点击外部关闭时清理（增加延迟避免与 change 冲突）
+  inp.addEventListener('blur', () => {
+    setTimeout(() => {
+      if (!handled && inp.parentNode) {
+        document.body.removeChild(inp);
+      }
+    }, 500);
+  });
+}
+
+// 覆盖内联脚本的 pickManualDate，使用独立的 appManualDate 变量
+function pickManualDate() {
+  showDatePicker(appManualDate, function(dt) {
+    appManualDate = dt;
+    const today = new Date();
+    if (dt.toDateString() === today.toDateString()) {
+      document.getElementById('manualDateBtn').textContent = '📅 今天';
+    } else {
+      document.getElementById('manualDateBtn').textContent = `📅 ${dt.getFullYear()}年${dt.getMonth()+1}月${dt.getDate()}日`;
+    }
+  }, 'date');
 }
 
 // ==================== 记录页 (pageRecords) ====================
@@ -561,10 +644,26 @@ function shiftRecordDate(delta) {
   renderRecords();
 }
 
+/** 记录页：点击日期文本弹出日期选择器 */
+function pickRecordDate() {
+  showDatePicker(currentRecordDate, function(dt) {
+    currentRecordDate = dt;
+    renderRecords();
+  }, 'date');
+}
+
 /** 统计页月份导航 */
 function shiftStatsDate(delta) {
   currentStatsMonth.setMonth(currentStatsMonth.getMonth() + delta);
   renderStats();
+}
+
+/** 统计页：点击月份文本弹出月份选择器 */
+function pickStatsDate() {
+  showDatePicker(currentStatsMonth, function(dt) {
+    currentStatsMonth = dt;
+    renderStats();
+  }, 'month');
 }
 
 /** 深色模式切换 */
@@ -582,12 +681,33 @@ function selectTheme(el, color) {
   window.Database.setSetting('theme_color', color);
 }
 
-/** AI 模式切换（本地/云端） */
-function toggleAIMode() {
+/** AI 模式切换（本地/云端） - 阶段四增强版 */
+async function toggleAIMode() {
   const isCloud = document.getElementById('aiModeToggle').classList.toggle('on');
   const mode = isCloud ? 'cloud' : 'local';
+
+  // 保存设置到数据库
   window.Database.setSetting('ai_mode', mode);
   updateAIModeUI(isCloud);
+
+  // 同步到 LLM 服务
+  if (window.LLMService) {
+    window.LLMService.refreshConfig();
+  }
+
+  // 切换到本地模式时，触发模型预加载
+  if (!isCloud && window.LLMService) {
+    const desc = document.getElementById('aiModeDesc');
+    try {
+      await window.LLMService.initLocalEngine((text, progress) => {
+        if (desc) desc.textContent = text + ' ' + Math.round((progress || 0) * 100) + '%';
+      });
+      if (desc) desc.textContent = '✅ 本地模型已就绪';
+    } catch (e) {
+      if (desc) desc.textContent = '⚠️ 本地模型加载失败（将使用降级方案）';
+      console.warn('本地模型加载失败:', e);
+    }
+  }
 }
 
 // ==================== 事件绑定 ====================
@@ -644,3 +764,303 @@ if (document.readyState === 'loading') {
 } else {
   initApp();
 }
+
+// ==================== 暴露到 window（供 index.html 内联脚本调用） ====================
+window.renderHome = renderHome;
+window.renderRecords = renderRecords;
+window.renderStats = renderStats;
+window.toggleAIMode = toggleAIMode;
+window.toggleDarkMode = toggleDarkMode;
+window.selectTheme = selectTheme;
+window.shiftRecordDate = shiftRecordDate;
+window.shiftStatsDate = shiftStatsDate;
+window.showToast = showToast;
+// 日期选择器函数也需要暴露到 window，供 app.html 的 onclick 调用
+// Android WebView 中部分版本不会自动将顶层 function 挂载到 window
+window.pickManualDate = pickManualDate;
+window.pickRecordDate = pickRecordDate;
+window.pickStatsDate = pickStatsDate;
+
+// ==================== AI 日期选择器 ====================
+//
+// 从 app.html 内联脚本迁移而来，使用 showDatePicker（带 try-catch 降级）
+// 原来的内联版本直接调用 inp.showPicker()，在 Android WebView 中可能
+// 抛异常或静默失败（无降级），导致点击日期按钮无反应。
+
+/** AI 结果卡片中选中的日期 */
+let aiSelectedDate = new Date();
+
+/**
+ * 弹出日期选择器，选择 AI 记账结果的日期
+ * 使用 showDatePicker 统一组件，兼容 Android WebView
+ */
+function pickAIDate() {
+  showDatePicker(aiSelectedDate, function(dt) {
+    aiSelectedDate = dt;
+    const picker = document.getElementById('aiDatePicker');
+    if (picker) {
+      picker.textContent = '📅 ' + dt.getFullYear() + '年' + (dt.getMonth() + 1) + '月' + dt.getDate() + '日';
+    }
+  }, 'date');
+}
+window.pickAIDate = pickAIDate;
+window.aiSelectedDate = aiSelectedDate;
+
+/** 供 app.html 内联脚本中的 selectAIType 调用兼容 */
+window.selectAIType = function(el) {
+  document.querySelectorAll('.ai-type-chip').forEach(c => c.classList.remove('active', 'expense', 'income'));
+  el.classList.add('active', el.dataset.type);
+};
+
+/**
+ * 根据分类名称查找 category_id
+ * 支持精确匹配和包含匹配
+ * @param {string} catName 分类名称
+ * @param {string} type 类型 ('expense'|'income')
+ * @returns {number|null} 分类 ID
+ */
+function getCategoryIdByName(catName, type) {
+  const categories = window.Database.getCategories(type);
+  // 精确匹配
+  for (const cat of categories) {
+    if (cat.name === catName) return cat.id;
+  }
+  // 包含匹配
+  for (const cat of categories) {
+    if (cat.name.includes(catName) || catName.includes(cat.name)) return cat.id;
+  }
+  return categories.length > 0 ? categories[0].id : null;
+}
+window.getCategoryIdByName = getCategoryIdByName;
+
+// ==================== 阶段五：SenseVoice 模型下载管理 ====================
+//
+// 在应用启动时检测 SenseVoice 语音识别模型是否已下载到本地（IndexedDB）。
+// 如果未下载，显示下载进度条遮罩，从国内镜像（ModelScope/hf-mirror.com）下载模型文件。
+// 下载完成后自动隐藏遮罩，进入应用主界面。
+//
+// 模型文件清单（sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17）：
+//   - model.int8.onnx  (~220MB，int8 量化版模型)
+//   - tokens.txt       (~309KB，词表文件)
+//
+// 国内镜像源（不需要科学上网）：
+//   1. ModelScope 魔搭社区（推荐）
+//   2. HuggingFace 国内镜像（hf-mirror.com）
+
+/** 模型下载是否已被用户跳过（避免反复弹出） */
+let modelDownloadSkipped = false;
+
+/**
+ * 启动时检查并下载模型
+ * - Web Speech API 模式：直接跳过（无需模型）
+ * - SenseVoice 模式：检查模型是否已安装，未安装则下载
+ */
+async function checkAndDownloadModelOnStartup() {
+  // Web Speech API 模式：无需下载模型，直接进入应用
+  if (window.ModelManager && window.ModelManager.getEngineMode &&
+      window.ModelManager.getEngineMode() === 'web_speech') {
+    console.log('[App] Web Speech API 模式，跳过模型下载');
+    hideModelDownloadOverlay();
+    return;
+  }
+
+  // 检查 ModelManager 是否加载
+  if (!window.ModelManager) {
+    console.warn('[App] ModelManager 未加载，跳过模型下载检测');
+    return;
+  }
+
+  // 检查遮罩元素是否存在
+  const overlay = document.getElementById('modelDownloadOverlay');
+  if (!overlay) {
+    console.warn('[App] 未找到模型下载遮罩元素，跳过');
+    return;
+  }
+
+  try {
+    console.log('[App] 检查 SenseVoice 模型安装状态...');
+    const installed = await window.ModelManager.isModelInstalled();
+
+    if (installed) {
+      console.log('[App] 模型已就绪，无需下载');
+      hideModelDownloadOverlay();
+      return;
+    }
+
+    console.log('[App] 检测到模型未安装，开始下载...');
+    showModelDownloadOverlay();
+    await startModelDownload();
+  } catch (err) {
+    console.error('[App] 模型下载检测失败:', err);
+    hideModelDownloadOverlay();
+  }
+}
+
+/**
+ * 显示模型下载遮罩
+ */
+function showModelDownloadOverlay() {
+  const overlay = document.getElementById('modelDownloadOverlay');
+  if (overlay) overlay.classList.add('show');
+
+  // 重置 UI 状态
+  const fill = document.getElementById('modelProgressFill');
+  const percent = document.getElementById('modelProgressPercent');
+  const size = document.getElementById('modelProgressSize');
+  const status = document.getElementById('modelStatusText');
+  const fileInfo = document.getElementById('modelFileInfo');
+  const retryBtn = document.getElementById('modelRetryBtn');
+
+  if (fill) fill.style.width = '0%';
+  if (percent) percent.textContent = '0%';
+  if (size) size.textContent = '0 MB';
+  if (status) status.textContent = '正在检查模型...';
+  if (fileInfo) fileInfo.textContent = '';
+  if (retryBtn) retryBtn.classList.remove('show');
+}
+
+/**
+ * 隐藏模型下载遮罩
+ */
+function hideModelDownloadOverlay() {
+  const overlay = document.getElementById('modelDownloadOverlay');
+  if (overlay) overlay.classList.remove('show');
+}
+
+/**
+ * 格式化文件大小显示
+ * @param {number} bytes 字节数
+ * @returns {string} 格式化后的字符串
+ */
+function formatModelSize(bytes) {
+  if (!bytes || bytes <= 0) return '0 MB';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+  return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+/**
+ * 开始下载模型（带进度回调）
+ * 此函数由遮罩中的「重试下载」按钮或启动检测逻辑调用
+ */
+async function startModelDownload() {
+  if (!window.ModelManager) {
+    alert('模型管理器未加载，无法下载');
+    return;
+  }
+
+  // 隐藏重试按钮（下载进行中不显示）
+  const retryBtn = document.getElementById('modelRetryBtn');
+  if (retryBtn) retryBtn.classList.remove('show');
+
+  // 更新状态文本
+  const status = document.getElementById('modelStatusText');
+  if (status) status.textContent = '开始下载...';
+
+  try {
+    const success = await window.ModelManager.downloadModel(function(info) {
+      updateModelDownloadUI(info);
+    });
+
+    if (success) {
+      // 下载完成，隐藏遮罩
+      const statusEl = document.getElementById('modelStatusText');
+      if (statusEl) statusEl.textContent = '✅ 模型下载完成';
+      setTimeout(() => {
+        hideModelDownloadOverlay();
+      }, 800);
+    } else {
+      // 下载失败，显示重试按钮
+      const statusEl = document.getElementById('modelStatusText');
+      if (statusEl) statusEl.textContent = '❌ 下载失败，请检查网络后重试';
+      if (retryBtn) retryBtn.classList.add('show');
+    }
+  } catch (err) {
+    console.error('[App] 模型下载异常:', err);
+    const statusEl = document.getElementById('modelStatusText');
+    if (statusEl) statusEl.textContent = '❌ 下载失败：' + (err.message || '未知错误');
+    if (retryBtn) retryBtn.classList.add('show');
+  }
+}
+
+/**
+ * 根据下载进度信息更新 UI
+ * @param {Object} info 下载进度信息
+ */
+function updateModelDownloadUI(info) {
+  const fill = document.getElementById('modelProgressFill');
+  const percent = document.getElementById('modelProgressPercent');
+  const size = document.getElementById('modelProgressSize');
+  const status = document.getElementById('modelStatusText');
+  const fileInfo = document.getElementById('modelFileInfo');
+
+  const overallPercent = info.overallPercent || 0;
+  const percentText = Math.round(overallPercent * 100) + '%';
+
+  // 更新进度条
+  if (fill) fill.style.width = (overallPercent * 100) + '%';
+  if (percent) percent.textContent = percentText;
+
+  // 更新已下载大小
+  if (size) {
+    const received = info.received || 0;
+    const total = info.total || 0;
+    if (total > 0) {
+      size.textContent = formatModelSize(received) + ' / ' + formatModelSize(total);
+    } else {
+      size.textContent = formatModelSize(received);
+    }
+  }
+
+  // 更新状态文本
+  if (status) {
+    switch (info.status) {
+      case 'downloading':
+        status.textContent = info.message || '正在下载...';
+        break;
+      case 'saving':
+        status.textContent = info.message || '正在保存到本地...';
+        break;
+      case 'skipping':
+        status.textContent = info.message || '跳过已下载的文件';
+        break;
+      case 'done':
+        status.textContent = '✅ 模型下载完成';
+        break;
+      case 'error':
+        status.textContent = '❌ ' + (info.message || '下载失败');
+        break;
+      default:
+        if (info.message) status.textContent = info.message;
+    }
+  }
+
+  // 更新文件信息
+  if (fileInfo && info.file) {
+    fileInfo.textContent = '当前文件: ' + info.file + ' (' + (info.fileIndex + 1) + '/' + info.fileTotal + ')';
+  }
+
+  // 下载速度（如果有的话）
+  if (status && info.speed && info.status === 'downloading') {
+    status.textContent = (info.message || '正在下载...') + ' · ' + info.speed.toFixed(2) + ' MB/s';
+  }
+}
+
+/**
+ * 跳过模型下载（用户选择先用手动记账）
+ * 此函数由遮罩中的「暂不下载」按钮调用
+ */
+function skipModelDownload() {
+  modelDownloadSkipped = true;
+  hideModelDownloadOverlay();
+  console.log('[App] 用户已跳过模型下载，可使用手动记账功能');
+  // 显示提示（如果 showToast 可用）
+  if (typeof window.showToast === 'function') {
+    window.showToast('已跳过模型下载，可使用手动记账');
+  }
+}
+
+// 暴露到 window 供 HTML 内联事件调用
+window.startModelDownload = startModelDownload;
+window.skipModelDownload = skipModelDownload;
+window.checkAndDownloadModelOnStartup = checkAndDownloadModelOnStartup;
