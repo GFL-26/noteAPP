@@ -1,9 +1,15 @@
 {
   "name": "noteapp",
   "version": "1.0.0",
-  "description": "",
+  "description": "记一笔：语音 AI 记账应用（Capacitor Android）",
   "main": "index.js",
+  "author": "记一笔 contributors",
+  "license": "MIT",
   "dependencies": {
+    "@ocr-web/core": "^0.2.1",
+    "@ocr-web/models-ppocrv5": "^0.1.1",
+    "esbuild": "^0.28.2",
+    "onnxruntime-web": "1.18.0",
     "sherpa-onnx": "^1.13.3",
     "sql.js": "^1.14.1"
   },
@@ -13,9 +19,20 @@
     "@capacitor/core": "^8.4.2"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node scripts/serve.js",
+    "prepare:web": "node scripts/prepare-web.js",
+    "build:ocr": "node build/build-ocr.js",
+    "security:check": "node scripts/check-secrets.js",
+    "android:sync": "npm run prepare:web && npx cap sync android",
+    "android:open": "npx cap open android",
+    "android:build": "npm run prepare:web && npx cap sync android && npx cap build android",
+    "test": "node --check scripts/check-secrets.js && node --check scripts/prepare-web.js && node --check scripts/serve.js && node --check js/app.js && node --check js/database.js && node --check js/llmService.js && node --check js/SenseVoiceService.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC"
+  "keywords": [
+    "bookkeeping",
+    "voice",
+    "ai",
+    "capacitor",
+    "android"
+  ]
 }

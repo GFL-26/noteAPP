@@ -14,47 +14,75 @@ let SQL = null;
 let db = null;
 const DB_STORAGE_KEY = 'noteapp_sqlite_db';
 
+// 出厂默认 API 配置：密钥一律留空，由用户安装后在设置中自行填写
+const DEFAULT_API_SETTINGS = {
+    llm_model_name: '',
+    llm_api_key: '',
+    llm_api_endpoint: 'https://api.openai.com/v1',
+    baidu_api_key: '',
+    baidu_secret_key: '',
+    glm_vision_model: 'glm-4.6v-flash',
+    glm_vision_api_key: '',
+    glm_vision_api_endpoint: 'https://open.bigmodel.cn/api/paas/v4/chat/completions'
+};
+
 /**
  * 初始化 SQL.js 并加载数据库
+ *
+ * 关键修复：原来从 CDN (cdnjs.cloudflare.com) 加载 sql.js，在国内经常
+ * 无法访问，导致数据库初始化失败、配置无法保存。现已改为加载本地打包
+ * 的 sql.js（位于 js/lib/sql-wasm.js），确保离线可用。
+ *
  * @returns {Promise<Database>} 数据库实例
  */
 async function initDatabase() {
     return new Promise((resolve, reject) => {
-        // 从CDN加载 sql.js
+        // 使用本地打包的 sql.js，避免依赖 CDN（国内 CDN 经常不可访问）
         const script = document.createElement('script');
-        script.src = 'https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js';
+        script.src = 'js/lib/sql-wasm.js';
         script.onload = async () => {
             try {
                 SQL = await initSqlJs({
-                    locateFile: file => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/${file}`
+                    // locateFile 指定 wasm 文件的本地路径
+                    locateFile: file => 'js/lib/' + file
                 });
-                
+                console.log('[DB] SQL.js 加载成功（本地）');
+
                 // 尝试从 localStorage 恢复数据库
                 const savedDb = localStorage.getItem(DB_STORAGE_KEY);
                 if (savedDb) {
                     const uint8 = new Uint8Array(JSON.parse(savedDb));
                     db = new SQL.Database(uint8);
+                    console.log('[DB] 从 localStorage 恢复数据库成功');
                 } else {
                     db = new SQL.Database();
+                    console.log('[DB] 创建新数据库');
                 }
-                
+
                 // 初始化表结构
                 await createTables();
-                
+
                 // 检查是否首次启动
                 const firstLaunch = getSetting('first_launch');
                 if (firstLaunch === '1' || firstLaunch === null) {
                     await initDefaultData();
                     setSetting('first_launch', '0');
                 }
-                
+
+                // 老版本升级：如果 API 配置为空，自动补上默认配置
+                ensureDefaultApiSettings();
+
                 saveDatabase();
                 resolve(db);
             } catch (err) {
+                console.error('[DB] 数据库初始化异常:', err);
                 reject(err);
             }
         };
-        script.onerror = () => reject(new Error('SQL.js 加载失败'));
+        script.onerror = () => {
+            console.error('[DB] 本地 sql-wasm.js 加载失败');
+            reject(new Error('SQL.js 加载失败'));
+        };
         document.head.appendChild(script);
     });
 }
@@ -167,11 +195,14 @@ function initDefaultData() {
     const defaultSettings = [
         ['theme_mode', 'system'],
         ['theme_color', 'blue'],
-        ['ai_mode', 'local'],
-        ['llm_model_name', ''],
-        ['llm_api_key', ''],
-        ['llm_api_endpoint', 'http://localhost:11434/v1'],
-        ['llm_local_ready', '0'],
+        ['llm_model_name', DEFAULT_API_SETTINGS.llm_model_name],
+        ['llm_api_key', DEFAULT_API_SETTINGS.llm_api_key],
+        ['llm_api_endpoint', DEFAULT_API_SETTINGS.llm_api_endpoint],
+        ['baidu_api_key', DEFAULT_API_SETTINGS.baidu_api_key],
+        ['baidu_secret_key', DEFAULT_API_SETTINGS.baidu_secret_key],
+        ['glm_vision_model', DEFAULT_API_SETTINGS.glm_vision_model],
+        ['glm_vision_api_key', DEFAULT_API_SETTINGS.glm_vision_api_key],
+        ['glm_vision_api_endpoint', DEFAULT_API_SETTINGS.glm_vision_api_endpoint],
         ['first_launch', '1']
     ];
     
@@ -184,33 +215,123 @@ function initDefaultData() {
     insertSetting.free();
 }
 
+/**
+ * 确保 API 配置项存在：老版本数据库可能缺少配置，
+ * 这里在启动时补全默认值；密钥保持空值，由用户在设置中填写。
+ */
+function ensureDefaultApiSettings() {
+    for (const key of Object.keys(DEFAULT_API_SETTINGS)) {
+        if (!getSetting(key)) {
+            setSetting(key, DEFAULT_API_SETTINGS[key]);
+        }
+    }
+}
+
 // ==================== 设置表操作 ====================
+
+// 关键修复：API 配置项同时写入 localStorage 作为兜底存储。
+// 当 SQL.js 加载失败或数据库未初始化时，仍可通过 localStorage 读取配置，
+// 确保 API 配置不会因数据库问题而丢失。
+// 这些键对应设置页面中的输入框，是 AI 语音记账的必需配置。
+var API_SETTING_KEYS = [
+    'llm_model_name',
+    'llm_api_key',
+    'llm_api_endpoint',
+    'baidu_api_key',
+    'baidu_secret_key',
+    'glm_vision_model',
+    'glm_vision_api_key',
+    'glm_vision_api_endpoint'
+];
+var API_SETTING_LS_PREFIX = 'noteapp_api_';
+
+/** 判断某个设置键是否为 API 配置项（需要 localStorage 兜底） */
+function isApiSettingKey(key) {
+    return API_SETTING_KEYS.indexOf(key) >= 0;
+}
 
 /**
  * 获取设置值
+ *
+ * 读取逻辑：
+ *   1. 优先从 SQLite 数据库读取
+ *   2. 如果数据库未就绪或值为空，且该键是 API 配置项，则从 localStorage 兜底读取
+ *
  * @param {string} key 设置键名
  * @returns {string|null} 设置值
  */
 function getSetting(key) {
-    const stmt = db.prepare('SELECT value FROM app_settings WHERE key = ?');
-    stmt.bind([key]);
-    if (stmt.step()) {
-        const value = stmt.getAsObject().value;
-        stmt.free();
-        return value;
+    // 1. 尝试从数据库读取
+    var dbValue = null;
+    if (db) {
+        try {
+            var stmt = db.prepare('SELECT value FROM app_settings WHERE key = ?');
+            stmt.bind([key]);
+            if (stmt.step()) {
+                dbValue = stmt.getAsObject().value;
+            }
+            stmt.free();
+        } catch (e) {
+            console.error('[DB] getSetting 读取失败:', key, e);
+        }
     }
-    stmt.free();
-    return null;
+
+    // 2. 如果数据库有非空值，直接返回
+    if (dbValue !== null && dbValue !== undefined && dbValue !== '') {
+        return dbValue;
+    }
+
+    // 3. 如果是 API 配置项，从 localStorage 兜底读取
+    if (isApiSettingKey(key)) {
+        try {
+            var lsValue = localStorage.getItem(API_SETTING_LS_PREFIX + key);
+            if (lsValue !== null && lsValue !== undefined) {
+                return lsValue;
+            }
+        } catch (e) {
+            console.error('[DB] getSetting localStorage 兜底读取失败:', key, e);
+        }
+        // 数据库与 localStorage 都没有时，使用出厂默认配置
+        if (DEFAULT_API_SETTINGS[key]) {
+            return DEFAULT_API_SETTINGS[key];
+        }
+    }
+
+    return dbValue;
 }
 
 /**
  * 设置配置值
+ *
+ * 写入逻辑：
+ *   1. 写入 SQLite 数据库（如果可用）
+ *   2. 如果是 API 配置项，同时写入 localStorage 作为兜底
+ *
  * @param {string} key 设置键名
  * @param {string} value 设置值
  */
 function setSetting(key, value) {
-    db.run(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`, [key, value]);
-    saveDatabase();
+    // 关键配置项打日志（不打印value完整值，只显示是否已填）
+    var display = isApiSettingKey(key) ? (value ? '(已填)' : '(空)') : value;
+    console.log('[DB] setSetting: '+key+' = '+display);
+    // 1. 写入数据库（如果可用）
+    if (db) {
+        try {
+            db.run(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`, [key, value]);
+            saveDatabase();
+        } catch (e) {
+            console.error('[DB] setSetting 写入失败:', key, e);
+        }
+    }
+
+    // 2. API 配置项同时写入 localStorage（兜底，确保配置不丢失）
+    if (isApiSettingKey(key)) {
+        try {
+            localStorage.setItem(API_SETTING_LS_PREFIX + key, value || '');
+        } catch (e) {
+            console.error('[DB] setSetting localStorage 兜底写入失败:', key, e);
+        }
+    }
 }
 
 /**
@@ -218,13 +339,40 @@ function setSetting(key, value) {
  * @returns {Object} 键值对对象
  */
 function getAllSettings() {
-    const stmt = db.prepare('SELECT * FROM app_settings');
-    const settings = {};
-    while (stmt.step()) {
-        const row = stmt.getAsObject();
-        settings[row.key] = row.value;
+    var settings = {};
+
+    // 1. 从数据库读取所有设置
+    if (db) {
+        try {
+            var stmt = db.prepare('SELECT * FROM app_settings');
+            while (stmt.step()) {
+                var row = stmt.getAsObject();
+                settings[row.key] = row.value;
+            }
+            stmt.free();
+        } catch (e) {
+            console.error('[DB] getAllSettings 读取失败:', e);
+        }
     }
-    stmt.free();
+
+    // 2. API 配置项：如果数据库值为空，用 localStorage 兜底
+    for (var i = 0; i < API_SETTING_KEYS.length; i++) {
+        var k = API_SETTING_KEYS[i];
+        if (!settings[k] || settings[k] === '') {
+            try {
+                var lsVal = localStorage.getItem(API_SETTING_LS_PREFIX + k);
+                if (lsVal !== null && lsVal !== undefined && lsVal !== '') {
+                    settings[k] = lsVal;
+                } else if (DEFAULT_API_SETTINGS[k]) {
+                    settings[k] = DEFAULT_API_SETTINGS[k];
+                }
+            } catch (e) { /* localStorage 不可用时忽略 */ }
+            if (!settings[k] && DEFAULT_API_SETTINGS[k]) {
+                settings[k] = DEFAULT_API_SETTINGS[k];
+            }
+        }
+    }
+
     return settings;
 }
 
@@ -338,12 +486,15 @@ function deleteCategory(id) {
  * @returns {number} 新记录ID
  */
 function addTransaction(transaction) {
+    console.log('[DB] addTransaction: ¥'+transaction.amount+' '+transaction.type+
+        ' catId='+transaction.category_id+' date='+(transaction.record_date||'(today)')+
+        ' note="'+(transaction.note||'')+'"');
     const now = new Date();
-    const today = transaction.record_date || 
+    const today = transaction.record_date ||
         `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const time = transaction.record_time || 
+    const time = transaction.record_time ||
         `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-    
+
     const stmt = db.prepare(`
         INSERT INTO transactions (amount, type, category_id, note, record_date, record_time)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -362,6 +513,7 @@ function addTransaction(transaction) {
     // 导致 last_insert_rowid() 返回 0。
     const newId = db.exec('SELECT last_insert_rowid()')[0].values[0][0];
     saveDatabase();
+    console.log('[DB] addTransaction 成功，新ID='+newId);
     return newId;
 }
 
@@ -481,7 +633,7 @@ function getSummary(startDate, endDate) {
         WHERE type = 'expense' AND record_date >= ? AND record_date <= ?
     `);
     expenseStmt.bind([startDate, endDate]);
-    const totalExpense = expenseStmt.step() ? expenseStmt.getAsObject().total : 0;
+    const totalExpense = expenseStmt.step() ? Number(expenseStmt.getAsObject().total) : 0;
     expenseStmt.free();
     
     const incomeStmt = db.prepare(`
@@ -490,13 +642,13 @@ function getSummary(startDate, endDate) {
         WHERE type = 'income' AND record_date >= ? AND record_date <= ?
     `);
     incomeStmt.bind([startDate, endDate]);
-    const totalIncome = incomeStmt.step() ? incomeStmt.getAsObject().total : 0;
+    const totalIncome = incomeStmt.step() ? Number(incomeStmt.getAsObject().total) : 0;
     incomeStmt.free();
     
     return {
-        totalExpense,
-        totalIncome,
-        balance: totalIncome - totalExpense
+        totalExpense: Math.round(totalExpense * 100) / 100,
+        totalIncome: Math.round(totalIncome * 100) / 100,
+        balance: Math.round((totalIncome - totalExpense) * 100) / 100
     };
 }
 
@@ -511,9 +663,9 @@ function getCurrentBalance() {
             COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) as balance
         FROM transactions
     `);
-    const balance = stmt.step() ? stmt.getAsObject().balance : 0;
+    const balance = stmt.step() ? Number(stmt.getAsObject().balance) : 0;
     stmt.free();
-    return balance;
+    return Math.round(balance * 100) / 100;
 }
 
 /**
@@ -544,8 +696,12 @@ function getCategorySummaryByMonth(month) {
     
     while (stmt.step()) {
         const row = stmt.getAsObject();
-        tempResults.push(row);
-        grandTotal += row.total;
+        const normalizedRow = {
+            ...row,
+            total: Math.round(Number(row.total) * 100) / 100
+        };
+        tempResults.push(normalizedRow);
+        grandTotal += normalizedRow.total;
     }
     stmt.free();
     
@@ -722,6 +878,204 @@ function checkBudgetWarnings(month) {
     return warnings;
 }
 
+// ==================== 数据导出/导入/清空/重置 ====================
+
+/**
+ * 导出完整备份（JSON）
+ * @returns {string} JSON 字符串
+ */
+function exportAllData() {
+    return JSON.stringify({
+        app: 'noteapp',
+        version: 2,
+        exportedAt: new Date().toISOString(),
+        categories: getCategories(),
+        transactions: getTransactions(),
+        budgets: getBudgets(),
+        settings: getAllSettings()
+    }, null, 2);
+}
+
+/**
+ * 导出账单 CSV（Excel 兼容）
+ * @returns {string} CSV 字符串
+ */
+function exportTransactionsCSV() {
+    function csvCell(value) {
+        var s = value === null || value === undefined ? '' : String(value);
+        if (/[",\r\n]/.test(s)) {
+            s = '"' + s.replace(/"/g, '""') + '"';
+        }
+        return s;
+    }
+
+    var rows = getTransactions();
+    var lines = ['日期,时间,类型,分类,金额,备注'];
+    rows.forEach(function(t) {
+        lines.push([
+            csvCell(t.record_date),
+            csvCell(t.record_time),
+            t.type === 'income' ? '收入' : '支出',
+            csvCell(t.category_name),
+            csvCell(t.amount),
+            csvCell(t.note)
+        ].join(','));
+    });
+
+    // 加 BOM，Excel 打开中文不乱码
+    return '\uFEFF' + lines.join('\r\n');
+}
+
+/**
+ * 从 JSON 备份恢复数据（替换当前全部数据）
+ * @param {string} jsonText 备份文件内容
+ * @returns {{success:boolean,message:string}}
+ */
+function importData(jsonText) {
+    if (!jsonText || typeof jsonText !== 'string') {
+        return { success: false, message: '请选择有效的 JSON 备份文件' };
+    }
+
+    // 去掉文件可能携带的 BOM
+    if (jsonText.charCodeAt(0) === 0xFEFF) {
+        jsonText = jsonText.slice(1);
+    }
+
+    var data;
+    try {
+        data = JSON.parse(jsonText);
+    } catch (e) {
+        return { success: false, message: '文件不是有效的 JSON 备份' };
+    }
+
+    if (!data || typeof data !== 'object') {
+        return { success: false, message: '备份文件格式不正确' };
+    }
+
+    var categories = Array.isArray(data.categories) ? data.categories : [];
+    var transactions = Array.isArray(data.transactions) ? data.transactions : [];
+    var budgets = Array.isArray(data.budgets) ? data.budgets : [];
+    var settings = data.settings && typeof data.settings === 'object' ? data.settings : {};
+
+    if (categories.length === 0 && transactions.length === 0) {
+        return { success: false, message: '备份文件中没有可恢复的数据' };
+    }
+
+    try {
+        db.run('BEGIN TRANSACTION');
+        db.run('DELETE FROM transactions');
+        db.run('DELETE FROM budgets');
+        db.run('DELETE FROM categories');
+        db.run('DELETE FROM app_settings');
+
+        var insertCategory = db.prepare(`
+            INSERT INTO categories (id, name, icon, color, type, is_default, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        `);
+        categories.forEach(function(c) {
+            insertCategory.run([
+                c.id,
+                c.name,
+                c.icon || '📌',
+                c.color || '#8e8e93',
+                c.type === 'income' ? 'income' : 'expense',
+                c.is_default === 0 ? 0 : 1,
+                c.sort_order || 0
+            ]);
+        });
+        insertCategory.free();
+
+        var insertBudget = db.prepare(`
+            INSERT INTO budgets (id, category_id, amount, month, type, created_at)
+            VALUES (?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+        `);
+        budgets.forEach(function(b) {
+            insertBudget.run([
+                b.id,
+                b.category_id || null,
+                b.amount,
+                b.month,
+                b.type || 'expense',
+                b.created_at || null
+            ]);
+        });
+        insertBudget.free();
+
+        var insertTransaction = db.prepare(`
+            INSERT INTO transactions (id, amount, type, category_id, note, record_date, record_time, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+        `);
+        transactions.forEach(function(t) {
+            insertTransaction.run([
+                t.id,
+                t.amount,
+                t.type === 'income' ? 'income' : 'expense',
+                t.category_id,
+                t.note || '',
+                t.record_date,
+                t.record_time || '00:00',
+                t.created_at || null
+            ]);
+        });
+        insertTransaction.free();
+
+        var insertSetting = db.prepare(`
+            INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)
+        `);
+        Object.keys(settings).forEach(function(key) {
+            insertSetting.run([key, settings[key] === null || settings[key] === undefined ? '' : String(settings[key])]);
+        });
+        insertSetting.run(['first_launch', '0']);
+        insertSetting.free();
+
+        db.run('COMMIT');
+        saveDatabase();
+        return { success: true, message: '导入成功，共 ' + transactions.length + ' 笔账单' };
+    } catch (e) {
+        try { db.run('ROLLBACK'); } catch (ignore) {}
+        console.error('[DB] 导入失败:', e);
+        return { success: false, message: '导入失败：' + (e.message || e) };
+    }
+}
+
+/**
+ * 清空所有账单数据（保留分类和设置）
+ * @returns {boolean}
+ */
+function clearAllTransactions() {
+    db.run('DELETE FROM transactions');
+    db.run('DELETE FROM budgets');
+    saveDatabase();
+    return true;
+}
+
+/**
+ * 恢复出厂设置（清空全部数据并重新初始化）
+ * @returns {boolean}
+ */
+function resetAllData() {
+    try {
+        if (db) db.close();
+    } catch (e) {
+        console.error('[DB] 关闭旧数据库失败:', e);
+    }
+
+    db = new SQL.Database();
+    createTables();
+    initDefaultData();
+    setSetting('first_launch', '0');
+
+    // 清除 localStorage 中的 API 兜底配置，避免重置后残留旧值
+    API_SETTING_KEYS.forEach(function(key) {
+        try {
+            localStorage.removeItem(API_SETTING_LS_PREFIX + key);
+        } catch (e) { /* localStorage 不可用时忽略 */ }
+    });
+
+    saveDatabase();
+    return true;
+}
+
 // ==================== 通用工具函数 ====================
 
 /**
@@ -795,6 +1149,13 @@ window.Database = {
     updateBudget,
     deleteBudget,
     checkBudgetWarnings,
+
+    // 数据备份与恢复
+    exportAllData,
+    exportTransactionsCSV,
+    importData,
+    clearAllTransactions,
+    resetAllData,
     
     // 工具函数
     getCurrentDate,

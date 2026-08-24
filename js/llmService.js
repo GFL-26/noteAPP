@@ -1,89 +1,110 @@
 /**
- * llmService.js - 阶段四 LLM服务抽象层
+ * llmService.js - AI记账服务（纯云端API模式）
  *
  * 职责：
- * 1. 统一封装本地（WebLLM）和云端（OpenAI兼容API）两种推理方式
- * 2. 提供记账专用 System Prompt，引导 LLM 输出结构化 JSON
- * 3. 支持降级方案：LLM解析失败时回退到正则提取
- * 4. 通过 window.Database 读取/写入 AI 相关配置
+ * 1. 通过云端LLM API解析自然语言记账指令
+ * 2. 支持多账目识别（一次语音识别可包含多笔账目）
+ * 3. 自动提取日期、金额、分类等结构化信息
+ * 4. 日期未识别时默认为今天
  *
  * 架构：
- *   parseTransaction(text) → 根据 ai_mode 设置路由
- *     ├─ local  → localInference() → 优先 WebLLM，失败则回退规则解析
- *     └─ cloud  → cloudInference() → HTTP API 调用
- *                  ↓
- *              JSON 解析 → 成功返回 / 失败走 fallbackParse()
+ *   parseTransaction(text) → cloudInference(text) → 解析为结构化数据
+ *     - 返回单条记录或记录数组（多账目场景）
+ *     - 日期未识别时自动填充为今天
  *
  * 使用方式：
  *   const result = await window.LLMService.parseTransaction('今天中午吃沙县小吃花了38块');
- *   // result = { amount: 38, type: 'expense', category: '餐饮', note: '沙县小吃午餐', date: '' }
+ *   // result = { amount: 38, type: 'expense', category: '餐饮', note: '沙县小吃午餐', date: '2026-07-31' }
+ *   // 或多账目：[{ amount: 38, ... }, { amount: 15, ... }]
  */
 
 (function (global) {
   'use strict';
 
+  // ==================== 统一日志模块（复用 app.js 注入的 Logger）====================
+  // 使用与 SenseVoiceService 相同的模式：优先使用全局 Logger.createLogger，
+  // 不存在则回退到带前缀的 console.*。这样保证输出格式统一、便于排查。
+  function _mkLogger() {
+    if (global.Logger && typeof global.Logger.createLogger === 'function') {
+      var lg = global.Logger.createLogger('LLMService');
+      return {
+        log: function () { lg.log.apply(lg, arguments); },
+        warn: function () { lg.warn.apply(lg, arguments); },
+        err: function () { lg.error.apply(lg, arguments); }
+      };
+    }
+    return {
+      log: function () { console.log.apply(console, ['[LLMService]'].concat(Array.prototype.slice.call(arguments))); },
+      warn: function () { console.warn.apply(console, ['[LLMService]'].concat(Array.prototype.slice.call(arguments))); },
+      err: function () { console.error.apply(console, ['[LLMService]'].concat(Array.prototype.slice.call(arguments))); }
+    };
+  }
+  var _l = _mkLogger();
+  function _log() { _l.log.apply(_l, arguments); }
+  function _warn() { _l.warn.apply(_l, arguments); }
+  function _err() { _l.err.apply(_l, arguments); }
+
   // ==================== 配置 ====================
 
   /**
-   * 当前运行时配置（从数据库读取后填充）
+   * 运行时配置（从数据库读取）
    */
-  const CONFIG = {
-    mode: 'local',
+  var CONFIG = {
     modelName: '',
     apiKey: '',
-    apiEndpoint: 'http://localhost:11434/v1',
-    cloudModel: ''
+    apiEndpoint: 'https://api.openai.com/v1',
+    glmVisionModel: 'glm-4.6v-flash',
+    glmVisionApiKey: '',
+    glmVisionApiEndpoint: 'https://open.bigmodel.cn/api/paas/v4/chat/completions'
   };
 
   /**
    * 记账专用 System Prompt
-   * 引导 LLM 从自然语言中提取结构化记账信息
+   * 支持单条和多条账目识别
+   * 日期识别：如果用户提到具体日期则提取，否则留空由应用层默认今天
    */
-  const SYSTEM_PROMPT = '你是一个智能记账助手。用户会用自然语言描述一笔消费或收入，你需要从中提取结构化信息。\n\n' +
-    '请严格按照以下 JSON 格式输出，不要输出任何其他内容：\n' +
-    '{\n' +
-    '  "amount": 数字（必填，单位：元）,\n' +
-    '  "type": "expense" 或 "income"（必填）,\n' +
-    '  "category": "分类名称（必填，支出：餐饮/交通/购物/娱乐/居住/医疗/教育/社交/通讯/其他；收入：工资/奖金/理财/其他收入）",\n' +
-    '  "note": "备注文字（选填，提炼关键信息）",\n' +
-    '  "date": "YYYY-MM-DD（选填，如用户未提及则留空）"\n' +
-    '}\n\n' +
-    '示例：\n' +
-    '用户说："今天中午吃沙县小吃花了38块"\n' +
-    '输出：{"amount":38,"type":"expense","category":"餐饮","note":"沙县小吃午餐","date":""}\n\n' +
-    '用户说："7月25号发了工资8000"\n' +
-    '输出：{"amount":8000,"type":"income","category":"工资","note":"发工资","date":"2026-07-25"}\n\n' +
-    '请只输出 JSON，不要有其他文字。';
+  function buildSystemPrompt() {
+    var now = new Date();
+    var weekdays = ['日', '一', '二', '三', '四', '五', '六'];
+    var todayStr = now.getFullYear() + '-' +
+      String(now.getMonth() + 1).padStart(2, '0') + '-' +
+      String(now.getDate()).padStart(2, '0');
+    var weekdayStr = '星期' + weekdays[now.getDay()];
 
-  // ==================== 状态 ====================
-
-  /** WebLLM 引擎单例 */
-  let localEngine = null;
-  /** 模型加载中标志 */
-  let isLocalEngineLoading = false;
-  /** 本地引擎就绪标志 */
-  let localEngineReady = false;
-  /** WebLLM 模块加载中标志 */
-  let webLLMLoading = false;
-  /** WebLLM 模块引用 */
-  let webLLMModule = null;
-  /** WebLLM 不可用标志（避免重复尝试加载） */
-  let webLLMUnavailable = false;
-  /** WebLLM 不可用时的错误信息 */
-  let webLLMErrorMsg = '';
-
-  // ==================== 工具函数 ====================
-
-  function log() {
-    console.log.apply(console, ['[LLMService]'].concat(Array.prototype.slice.call(arguments)));
-  }
-
-  function warn() {
-    console.warn.apply(console, ['[LLMService]'].concat(Array.prototype.slice.call(arguments)));
-  }
-
-  function err() {
-    console.error.apply(console, ['[LLMService]'].concat(Array.prototype.slice.call(arguments)));
+    return '你是一个智能记账助手。用户会用自然语言描述一笔或多笔消费/收入，你需要从中提取结构化信息。\n\n' +
+      '【当前日期】今天是 ' + todayStr + '（' + weekdayStr + '）。所有相对日期（今天、昨天、前天、上周二等）都必须基于这个日期计算。\n\n' +
+      '请严格按照以下 JSON 格式输出，不要输出任何其他内容。\n' +
+      '【重要规则】\n' +
+      '1. 必须至少输出 1 条有效账目，禁止输出空数组 []！\n' +
+      '2. 当无法识别出账目时（如用户只说"你好"等无关内容），请输出如下对象表示失败：\n' +
+      '   {"error":"无法识别账目信息，请重新描述包含金额/分类的记账语句"}\n' +
+      '3. 严禁只输出 []，否则前端会判为解析失败。\n\n' +
+      '单条记录格式：\n' +
+      '{\n' +
+      '  "amount": 数字（必填，单位：元，正数）,\n' +
+      '  "type": "expense" 或 "income"（必填）,\n' +
+      '  "category": "分类名称（必填，支出：餐饮/交通/购物/娱乐/居住/医疗/教育/社交/通讯/其他；收入：工资/奖金/理财/其他收入）",\n' +
+      '  "note": "备注文字（选填，提炼关键信息）",\n' +
+      '  "date": "YYYY-MM-DD格式的日期（选填，如用户未提及具体日期则填空字符串）"\n' +
+      '}\n\n' +
+      '多条记录格式（当用户一段话中包含多笔账目时使用）：\n' +
+      '[\n' +
+      '  { "amount": 数字, "type": "expense或income", "category": "分类", "note": "备注", "date": "YYYY-MM-DD或空字符串" },\n' +
+      '  { "amount": 数字, "type": "expense或income", "category": "分类", "note": "备注", "date": "YYYY-MM-DD或空字符串" }\n' +
+      ']\n\n' +
+      '日期理解规则：\n' +
+      '- "今天""今日" → ' + todayStr + '\n' +
+      '- 昨天、前天、上周二等相对日期，按【当前日期】推算成具体日期\n' +
+      '- "7月25号" "7月25日" → 当年的7月25日\n' +
+      '- 未提及日期 → 设为空字符串\n\n' +
+      '示例：\n' +
+      '用户说："今天中午吃沙县小吃花了38块"\n' +
+      '输出：{"amount":38,"type":"expense","category":"餐饮","note":"沙县小吃午餐","date":"' + todayStr + '"}\n\n' +
+      '用户说："7月25号发了工资8000"\n' +
+      '输出：{"amount":8000,"type":"income","category":"工资","note":"发工资","date":"' + now.getFullYear() + '-07-25"}\n\n' +
+      '用户说："早上买早餐花了8块，地铁3块，中午外卖25块"\n' +
+      '输出：[{"amount":8,"type":"expense","category":"餐饮","note":"早餐","date":"' + todayStr + '"},{"amount":3,"type":"expense","category":"交通","note":"地铁","date":"' + todayStr + '"},{"amount":25,"type":"expense","category":"餐饮","note":"外卖午餐","date":"' + todayStr + '"}]\n\n' +
+      '请只输出 JSON，不要有任何解释文字或多余内容。';
   }
 
   /**
@@ -91,373 +112,92 @@
    */
   function refreshConfig() {
     try {
-      const db = global.Database;
+      var db = global.Database;
       if (!db) return;
-      CONFIG.mode = db.getSetting('ai_mode') || 'local';
       CONFIG.modelName = db.getSetting('llm_model_name') || '';
       CONFIG.apiKey = db.getSetting('llm_api_key') || '';
-      CONFIG.apiEndpoint = db.getSetting('llm_api_endpoint') || 'http://localhost:11434/v1';
-      CONFIG.cloudModel = CONFIG.modelName || 'qwen2.5:0.5b';
+      CONFIG.apiEndpoint = db.getSetting('llm_api_endpoint') || 'https://api.openai.com/v1';
+      CONFIG.glmVisionModel = db.getSetting('glm_vision_model') || 'glm-4.6v-flash';
+      CONFIG.glmVisionApiKey = db.getSetting('glm_vision_api_key') || '';
+      CONFIG.glmVisionApiEndpoint = db.getSetting('glm_vision_api_endpoint') ||
+        'https://open.bigmodel.cn/api/paas/v4/chat/completions';
     } catch (e) {
-      warn('刷新配置失败，使用默认值:', e);
-    }
-  }
-
-  // ==================== WebLLM 动态加载 ====================
-
-  /**
-   * 动态加载 WebLLM 模块（通过 script 标签方式加载，避免 ESM 兼容性问题）
-   * 使用 UMD 风格的全局变量方式加载
-   * @returns {Promise<Object>} WebLLM 模块对象
-   */
-  async function loadWebLLMModule() {
-    if (webLLMUnavailable) {
-      throw new Error('WebLLM 不可用: ' + webLLMErrorMsg);
-    }
-    if (webLLMModule) return webLLMModule;
-    if (webLLMLoading) {
-      return new Promise(function (resolve, reject) {
-        var check = setInterval(function () {
-          if (webLLMModule) {
-            clearInterval(check);
-            resolve(webLLMModule);
-          }
-          if (webLLMUnavailable) {
-            clearInterval(check);
-            reject(new Error(webLLMErrorMsg));
-          }
-        }, 100);
-        setTimeout(function () {
-          clearInterval(check);
-          reject(new Error('WebLLM 加载超时'));
-        }, 30000);
-      });
-    }
-
-    webLLMLoading = true;
-    try {
-      log('开始加载 WebLLM 模块...');
-
-      // 方案一：尝试通过 esm.sh bundle 模式加载（推荐）
-      try {
-        const mod = await loadViaEsmBundle();
-        webLLMModule = mod;
-        log('WebLLM ESM 模块加载成功');
-        return webLLMModule;
-      } catch (e1) {
-        log('ESM bundle 方式失败，尝试 script 标签方式:', e1.message);
-      }
-
-      // 方案二：通过 script 标签加载 UMD 版本
-      try {
-        const mod2 = await loadViaScriptTag();
-        webLLMModule = mod2;
-        log('WebLLM script 标签加载成功');
-        return webLLMModule;
-      } catch (e2) {
-        log('Script 标签方式也失败:', e2.message);
-      }
-
-      // 两种方式都失败
-      webLLMUnavailable = true;
-      webLLMErrorMsg = '浏览器不支持 WebLLM 加载';
-      throw new Error(webLLMErrorMsg);
-
-    } catch (e) {
-      webLLMLoading = false;
-      if (!webLLMUnavailable) {
-        webLLMUnavailable = true;
-        webLLMErrorMsg = e.message || '未知错误';
-      }
-      err('WebLLM 模块加载失败:', e);
-      throw e;
+      _warn('刷新配置失败，使用默认值:', e.message || e);
     }
   }
 
   /**
-   * 通过国内镜像加载 WebLLM ESM bundle
-   * bundle 模式会将所有依赖打包，避免 createRequire 等兼容性问题
-   * 优先使用 jsDelivr 国内加速节点，备用 esm.sh
+   * 图片记账专用 System Prompt
+   * 用于 GLM-4.6V 识别小票、截图等图片中的收支信息
    */
-  async function loadViaEsmBundle() {
-    // 国内镜像列表（按优先级排列）
-    var esmMirrors = [
-      'https://fastly.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.84/bundle.mjs',
-      'https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.84/bundle.mjs',
-      'https://esm.run/@mlc-ai/web-llm@0.2.84',
-      'https://esm.sh/@mlc-ai/web-llm@0.2.84/bundle'
-    ];
+  function buildImageSystemPrompt() {
+    var now = new Date();
+    var weekdays = ['日', '一', '二', '三', '四', '五', '六'];
+    var todayStr = now.getFullYear() + '-' +
+      String(now.getMonth() + 1).padStart(2, '0') + '-' +
+      String(now.getDate()).padStart(2, '0');
+    var weekdayStr = '星期' + weekdays[now.getDay()];
 
-    var lastError = null;
-    for (var i = 0; i < esmMirrors.length; i++) {
-      try {
-        log('尝试加载 WebLLM ESM:', esmMirrors[i]);
-        var mod = await import(esmMirrors[i]);
-        if (typeof mod.CreateMLCEngine === 'function') {
-          log('WebLLM ESM 加载成功:', esmMirrors[i]);
-          return mod;
-        }
-        // 有些导出名不同，尝试 ChatModule
-        if (typeof mod.ChatModule === 'function') {
-          mod.CreateMLCEngine = mod.ChatModule;
-          return mod;
-        }
-        lastError = new Error('ESM 中未找到 CreateMLCEngine: ' + esmMirrors[i]);
-      } catch (e) {
-        log('镜像加载失败:', esmMirrors[i], e.message);
-        lastError = e;
-      }
-    }
-    throw lastError || new Error('所有 ESM 镜像均加载失败');
-  }
-
-  /**
-   * 通过 script 标签加载 UMD 版本（备选方案）
-   */
-  function loadViaScriptTag() {
-    return new Promise(function (resolve, reject) {
-      // 检查是否已存在
-      if (document.getElementById('webllm-umd-script')) {
-        var existing = document.getElementById('webllm-umd-script');
-        existing.addEventListener('load', function () {
-          if (window.webllm) resolve(window.webllm);
-          else reject(new Error('WebLLM UMD 全局变量未找到'));
-        });
-        existing.addEventListener('error', function () {
-          reject(new Error('WebLLM UMD 加载失败'));
-        });
-        return;
-      }
-
-      var script = document.createElement('script');
-      script.id = 'webllm-umd-script';
-      // 国内镜像列表，按优先级尝试
-      var umdMirrors = [
-        'https://fastly.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.84/dist/web-llm.min.js',
-        'https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.84/dist/web-llm.min.js',
-        'https://unpkg.com/@mlc-ai/web-llm@0.2.84/dist/web-llm.min.js'
-      ];
-      script.src = umdMirrors[0]; // 先尝试第一个
-      script.onload = function () {
-        if (window.webllm) {
-          resolve(window.webllm);
-        } else if (window.ChatModule || window.CreateMLCEngine) {
-          // 可能暴露了其他全局名
-          var mod = {};
-          if (window.CreateMLCEngine) mod.CreateMLCEngine = window.CreateMLCEngine;
-          if (window.ChatModule) mod.ChatModule = window.ChatModule;
-          resolve(mod);
-        } else {
-          reject(new Error('WebLLM UMD 全局变量未找到'));
-        }
-      };
-      script.onerror = function () {
-        reject(new Error('WebLLM UMD 脚本加载失败'));
-      };
-      document.head.appendChild(script);
-
-      // 超时保护
-      setTimeout(function () {
-        reject(new Error('WebLLM UMD 加载超时'));
-      }, 30000);
-    });
-  }
-
-  // ==================== 本地引擎管理 ====================
-
-  /**
-   * 初始化本地 WebLLM 引擎
-   * 首次调用会下载模型文件并初始化推理引擎
-   * 后续调用直接返回已就绪的引擎
-   * @param {Function} progressCallback 进度回调 (text, progress) => void
-   * @returns {Promise<Object>} WebLLM 引擎实例
-   */
-  async function initLocalEngine(progressCallback) {
-    if (localEngineReady && localEngine) {
-      return localEngine;
-    }
-
-    if (isLocalEngineLoading) {
-      return new Promise(function (resolve, reject) {
-        var check = setInterval(function () {
-          if (localEngineReady) {
-            clearInterval(check);
-            resolve(localEngine);
-          }
-        }, 200);
-        setTimeout(function () {
-          clearInterval(check);
-          reject(new Error('本地引擎初始化超时'));
-        }, 120000);
-      });
-    }
-
-    isLocalEngineLoading = true;
-
-    try {
-      const webLLM = await loadWebLLMModule();
-
-      if (!navigator.gpu) {
-        warn('当前浏览器不支持 WebGPU，WebLLM 性能可能受限');
-      }
-
-      // ===== 国内镜像配置 =====
-      // WebLLM 默认从 huggingface.co 下载模型，国内访问困难
-      // 改为使用 hf-mirror.com（HuggingFace 国内镜像）
-      var HF_MIRROR = 'https://hf-mirror.com';
-
-      // 候选模型列表，按优先级尝试
-      const modelCandidates = [];
-      if (CONFIG.modelName) modelCandidates.push(CONFIG.modelName);
-      modelCandidates.push('Qwen2.5-0.5B-Instruct-q4f16_1-MLC');
-      modelCandidates.push('Phi-3-mini-4k-instruct-q4f16_1-MLC');
-
-      let lastError = null;
-      for (let i = 0; i < modelCandidates.length; i++) {
-        const model = modelCandidates[i];
-        if (!model) continue;
-
-        log('尝试加载模型:', model);
-        progressCallback && progressCallback('正在加载模型...', 0);
-
-        try {
-          // 构造引擎配置，使用国内镜像下载模型
-          var engineConfig = {
-            temperature: 0.1,
-            top_p: 0.9,
-            progressCallback: function (progress) {
-              if (progressCallback) {
-                progressCallback(progress.text || '加载中...', progress.progress || 0);
-              }
-            }
-          };
-
-          // 尝试设置模型库 URL 前缀为国内镜像
-          // WebLLM 支持 modelLibURLPrefix 参数来覆盖默认的模型下载地址
-          if (webLLM.modelLibURLPrefix !== undefined) {
-            webLLM.modelLibURLPrefix = HF_MIRROR + '/mlcai/';
-          }
-
-          // 尝试修改 prebuiltAppConfig 中的模型 URL
-          if (webLLM.prebuiltAppConfig) {
-            var cfg = webLLM.prebuiltAppConfig;
-            // 修改模型库 URL 前缀
-            if (cfg.modelLibURLPrefix) {
-              cfg.modelLibURLPrefix = HF_MIRROR + cfg.modelLibURLPrefix.replace(/^https?:\/\/[^/]+/, '');
-            }
-            // 修改每个模型的下载地址
-            if (cfg.model_list) {
-              for (var j = 0; j < cfg.model_list.length; j++) {
-                var item = cfg.model_list[j];
-                // 替换 model_url 中的 huggingface.co 为 hf-mirror.com
-                if (item.model_url) {
-                  item.model_url = item.model_url.replace(/https?:\/\/huggingface\.co/g, HF_MIRROR);
-                }
-                // 替换 model_lib_url
-                if (item.model_lib_url) {
-                  item.model_lib_url = item.model_lib_url.replace(/https?:\/\/huggingface\.co/g, HF_MIRROR);
-                }
-                // 替换 vram_required_MB
-                if (item.low_resource_required) {
-                  // 保留原有配置
-                }
-              }
-            }
-          }
-
-          localEngine = await webLLM.CreateMLCEngine(model, engineConfig);
-
-          CONFIG.modelName = model;
-          log('模型加载成功:', model);
-          break;
-        } catch (reloadErr) {
-          log('模型加载失败:', model, reloadErr.message);
-          lastError = reloadErr;
-          localEngine = null;
-          if (i === modelCandidates.length - 1) throw reloadErr;
-        }
-      }
-
-      if (!localEngine) {
-        throw lastError || '所有模型均加载失败';
-      }
-
-      localEngineReady = true;
-      isLocalEngineLoading = false;
-
-      try {
-        global.Database && global.Database.setSetting('llm_local_ready', '1');
-      } catch (e) { /* ignore */ }
-
-      log('本地模型初始化完成');
-      return localEngine;
-
-    } catch (error) {
-      isLocalEngineLoading = false;
-      localEngine = null;
-      localEngineReady = false;
-      err('本地模型加载失败:', error);
-
-      try {
-        global.Database && global.Database.setSetting('llm_local_ready', '0');
-      } catch (e) { /* ignore */ }
-
-      throw error;
-    }
-  }
-
-  /**
-   * 本地推理：使用 WebLLM 引擎解析文本
-   * @param {string} userText 用户输入的自然语言文本
-   * @returns {Promise<string>} LLM 原始输出文本
-   */
-  async function localInference(userText) {
-    if (!localEngineReady) {
-      await initLocalEngine();
-    }
-
-    const messages = [
-      { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: userText }
-    ];
-
-    const response = await localEngine.chat.completions.create({
-      messages: messages,
-      temperature: 0.1,
-      max_tokens: 300
-    });
-
-    return response.choices[0].message.content;
+    return '你是一个智能记账助手，擅长识别图片中的账目信息。请仔细观察用户提供的图片（小票、收据、付款截图、账单截图等），完整提取每一笔消费或收入。\n\n' +
+      '【当前日期】今天是 ' + todayStr + '（' + weekdayStr + '）。图片日期未注明时使用当前日期。\n\n' +
+      '请严格按照以下 JSON 格式输出，不要输出任何其他内容。\n' +
+      '【重要规则】\n' +
+      '1. 只根据图片中真实可见的信息记账，不要臆测图片中不存在的金额、分类或备注。\n' +
+      '2. 图片中如有多个项目，请输出数组；只有一笔时输出单条对象。\n' +
+      '3. 必须至少输出 1 条有效账目，禁止输出空数组 []。\n' +
+      '4. 当图片不是账单或无法识别出任何账目时，输出 {"error":"图片中未识别到有效账目信息"}。\n\n' +
+      '单条记录格式：\n' +
+      '{\n' +
+      '  "amount": 数字（必填，单位：元，正数）,\n' +
+      '  "type": "expense" 或 "income"（必填）,\n' +
+      '  "category": "分类名称（必填，支出：餐饮/交通/购物/娱乐/居住/医疗/教育/社交/通讯/其他；收入：工资/奖金/理财/其他收入）",\n' +
+      '  "note": "备注文字（选填，提炼图片中的商品或项目信息）",\n' +
+      '  "date": "YYYY-MM-DD格式的日期（选填，图片未注明时填空字符串）"\n' +
+      '}\n\n' +
+      '多条记录格式：\n' +
+      '[\n' +
+      '  { "amount": 数字, "type": "expense或income", "category": "分类", "note": "备注", "date": "YYYY-MM-DD或空字符串" }\n' +
+      ']\n\n' +
+      '请只输出 JSON，不要有任何解释文字或多余内容。';
   }
 
   // ==================== 云端推理 ====================
 
   /**
    * 云端推理：调用 OpenAI 兼容 API
-   * 支持 Ollama、OpenAI、DeepSeek、通义千问等
+   * 支持所有兼容 OpenAI API 的服务（DeepSeek、通义千问、Ollama、gpt-4o 等）
    * @param {string} userText 用户输入的自然语言文本
    * @returns {Promise<string>} API 返回的文本内容
    */
   async function cloudInference(userText) {
-    const endpoint = CONFIG.apiEndpoint || 'http://localhost:11434/v1';
-    const model = CONFIG.cloudModel || 'qwen2.5:0.5b';
+    refreshConfig();
 
-    let url = endpoint;
+    var endpoint = CONFIG.apiEndpoint || 'https://api.openai.com/v1';
+    var model = CONFIG.modelName || 'gpt-4o';
+
+    if (!endpoint || !endpoint.trim()) {
+      throw new Error('API地址未配置，请在设置中填写API地址');
+    }
+    if (!model || !model.trim()) {
+      throw new Error('模型名称未配置，请在设置中填写模型名称');
+    }
+
+    var url = endpoint.trim();
     if (!url.endsWith('/chat/completions')) {
       url = url.replace(/\/$/, '') + '/chat/completions';
     }
 
-    const body = {
-      model: model,
+    var body = {
+      model: model.trim(),
       messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: buildSystemPrompt() },
         { role: 'user', content: userText }
       ],
       temperature: 0.1,
-      max_tokens: 300
+      max_tokens: 500
     };
 
-    const headers = {
+    var headers = {
       'Content-Type': 'application/json'
     };
 
@@ -465,349 +205,840 @@
       headers['Authorization'] = 'Bearer ' + CONFIG.apiKey.trim();
     }
 
-    const response = await fetch(url, {
+    _log('调用云端LLM接口:', url, '模型:', model,
+      '请求体长度:', JSON.stringify(body).length + ' bytes');
+
+    var t0 = Date.now();
+    var response = await fetch(url, {
       method: 'POST',
       headers: headers,
       body: JSON.stringify(body)
     });
+    var dt = Date.now() - t0;
 
     if (!response.ok) {
-      const errText = await response.text();
-      throw new Error('API 调用失败 (' + response.status + '): ' + errText);
+      var errText = '';
+      try { errText = await response.text(); } catch (e) { /* ignore */ }
+      _err('API调用失败 (HTTP ' + response.status + '), 耗时 ' + dt + 'ms, body:',
+        errText ? errText.slice(0, 300) : '(空)');
+      throw new Error('API调用失败 (HTTP ' + response.status + '): ' + errText);
     }
 
-    const data = await response.json();
+    var data = await response.json();
 
     if (!data.choices || !data.choices[0]) {
-      throw new Error('API 返回格式异常: ' + JSON.stringify(data));
+      _err('API返回无choices字段:', JSON.stringify(data).slice(0, 400));
+      throw new Error('API返回格式异常: ' + JSON.stringify(data));
     }
 
-    return data.choices[0].message.content;
+    var content = data.choices[0].message.content;
+    _log('LLM响应成功，耗时 ' + dt + 'ms, 文本长度:', content ? content.length : 0,
+      '前120字:', content ? content.slice(0, 120) : '(空)');
+    return content;
   }
 
-  // ==================== 统一入口 ====================
-
   /**
-   * 解析自然语言记账指令
-   * 根据当前 AI 模式选择本地或云端推理
-   * 失败时降级到正则提取
-   * @param {string} text 用户输入的自然语言文本
-   * @returns {Promise<Object>} 结构化记账数据 { amount, type, category, note, date }
+   * 调用 GLM-4.6V 识别图片，返回模型文本
+   * 使用智谱开放平台 OpenAI 兼容接口
+   * @param {string} imageInput 图片 data URL 或 http(s) URL
+   * @returns {Promise<string>}
    */
-  async function parseTransaction(text) {
-    if (!text || !text.trim()) {
-      return fallbackParse(text || '');
-    }
-
+  async function cloudImageInference(imageInput) {
     refreshConfig();
-    const mode = CONFIG.mode;
 
-    // 本地模式：优先尝试 WebLLM，失败则回退到规则解析
-    if (mode === 'local') {
-      // 如果 WebLLM 已知不可用，直接走规则解析
-      if (webLLMUnavailable) {
-        warn('WebLLM 不可用，使用规则解析');
-        const result = fallbackParse(text);
-        result._fallback = true;
-        result._reason = webLLMErrorMsg;
-        return result;
-      }
+    var endpoint = CONFIG.glmVisionApiEndpoint ||
+      'https://open.bigmodel.cn/api/paas/v4/chat/completions';
+    var model = CONFIG.glmVisionModel || 'glm-4.6v-flash';
 
-      try {
-        const rawResult = await localInference(text);
-        return parseLLMResult(rawResult, text);
-      } catch (error) {
-        warn('本地 LLM 推理失败，降级到规则解析:', error.message);
-        const result = fallbackParse(text);
-        result._fallback = true;
-        result._error = error.message;
-        return result;
-      }
+    if (!endpoint || !endpoint.trim()) {
+      throw new Error('图片识别 API 地址未配置，请在「API Key 配置」中填写');
+    }
+    if (!model || !model.trim()) {
+      throw new Error('图片识别模型名称未配置，请在「API Key 配置」中填写');
+    }
+    if (!CONFIG.glmVisionApiKey || !CONFIG.glmVisionApiKey.trim()) {
+      throw new Error('GLM-4.6V API Key 未配置，请在「API Key 配置」中填写');
     }
 
-    // 云端模式
-    try {
-      const rawResult = await cloudInference(text);
-      return parseLLMResult(rawResult, text);
-    } catch (error) {
-      warn('云端 LLM 推理失败，降级到规则解析:', error.message);
-      const result = fallbackParse(text);
-      result._fallback = true;
-      result._error = error.message;
-      return result;
+    var url = endpoint.trim();
+    if (!url.endsWith('/chat/completions')) {
+      url = url.replace(/\/$/, '') + '/chat/completions';
     }
-  }
 
-  /**
-   * 解析 LLM 输出结果为结构化数据
-   * @param {string} rawResult LLM 原始输出
-   * @param {string} originalText 用户原始输入（用于降级）
-   * @returns {Object} 结构化记账数据
-   */
-  function parseLLMResult(rawResult, originalText) {
-    try {
-      const jsonStr = cleanJsonOutput(rawResult);
-      const parsed = JSON.parse(jsonStr);
-
-      if (typeof parsed.amount === 'number' && parsed.type && parsed.category) {
-        if (parsed.date && typeof parsed.date === 'string') {
-          parsed.date = normalizeDate(parsed.date);
-        } else {
-          parsed.date = '';
+    var body = {
+      model: model.trim(),
+      messages: [
+        { role: 'system', content: buildImageSystemPrompt() },
+        {
+          role: 'user',
+          content: [
+            { type: 'image_url', image_url: { url: imageInput } },
+            { type: 'text', text: '请识别这张图片中的账目并输出 JSON。' }
+          ]
         }
-        parsed.amount = Number(parsed.amount.toFixed(2));
-        return parsed;
+      ],
+      temperature: 0.1,
+      max_tokens: 1500
+    };
+
+    var headers = {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + CONFIG.glmVisionApiKey.trim()
+    };
+
+    _log('调用GLM-4.6V图片识别:', url, '模型:', model,
+      '图片输入长度:', String(imageInput).slice(0, 80) + '...');
+
+    var t0 = Date.now();
+    var response = await fetch(url, {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify(body)
+    });
+    var dt = Date.now() - t0;
+
+    if (!response.ok) {
+      var errText = '';
+      try { errText = await response.text(); } catch (e) { /* ignore */ }
+      _err('GLM图片识别失败 (HTTP ' + response.status + '), 耗时 ' + dt + 'ms, body:',
+        errText ? errText.slice(0, 300) : '(空)');
+      if (response.status === 429) {
+        throw new Error('GLM-4.6V 请求过于频繁（HTTP 429），请稍后重试');
       }
-
-      warn('LLM 输出缺少必要字段，降级到规则解析');
-      const fallback = fallbackParse(originalText);
-      fallback._fallback = true;
-      return fallback;
-
-    } catch (parseError) {
-      warn('JSON 解析失败，降级到规则解析:', parseError.message);
-      const fallback = fallbackParse(originalText);
-      fallback._fallback = true;
-      return fallback;
+      throw new Error('GLM图片识别调用失败 (HTTP ' + response.status + '): ' + errText);
     }
+
+    var data = await response.json();
+
+    if (!data.choices || !data.choices[0]) {
+      _err('GLM图片识别返回无choices字段:', JSON.stringify(data).slice(0, 400));
+      throw new Error('GLM图片识别返回格式异常: ' + JSON.stringify(data));
+    }
+
+    var content = data.choices[0].message.content;
+    if (Array.isArray(content)) {
+      content = content
+        .filter(function (part) { return part && typeof part.text === 'string'; })
+        .map(function (part) { return part.text; })
+        .join('');
+    }
+    _log('GLM图片识别成功，耗时 ' + dt + 'ms, 文本长度:', content ? content.length : 0,
+      '前120字:', content ? content.slice(0, 120) : '(空)');
+    return content;
   }
 
+  // ==================== 日期处理 ====================
+
   /**
-   * 清理 LLM 输出中的 Markdown 代码块标记
+   * 获取今天的日期字符串 YYYY-MM-DD
+   * @returns {string}
    */
-  function cleanJsonOutput(raw) {
-    let str = raw.trim();
-    str = str.replace(/```json\s*/gi, '');
-    str = str.replace(/```\s*/g, '');
-    str = str.trim();
+  function getTodayStr() {
+    var now = new Date();
+    return now.getFullYear() + '-' +
+      String(now.getMonth() + 1).padStart(2, '0') + '-' +
+      String(now.getDate()).padStart(2, '0');
+  }
 
-    if (!str.startsWith('{')) {
-      const firstBrace = str.indexOf('{');
-      const lastBrace = str.lastIndexOf('}');
-      if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
-        str = str.substring(firstBrace, lastBrace + 1);
-      }
-    }
+  var WEEKDAY_MAP = {
+    '一': 0, '二': 1, '三': 2, '四': 3, '五': 4, '六': 5, '日': 6, '天': 6
+  };
 
-    return str;
+  function formatDate(d) {
+    return d.getFullYear() + '-' +
+      String(d.getMonth() + 1).padStart(2, '0') + '-' +
+      String(d.getDate()).padStart(2, '0');
+  }
+
+  function addDays(base, days) {
+    var d = new Date(base);
+    d.setDate(d.getDate() + days);
+    return d;
+  }
+
+  function getMondayStart(base) {
+    var d = new Date(base);
+    var offset = (d.getDay() + 6) % 7;
+    d.setDate(d.getDate() - offset);
+    return d;
+  }
+
+  function resolveWeekdayExpression(expr) {
+    var now = new Date();
+    var m = expr.match(/(?:上个星期|上星期|上周|上个礼拜|上礼拜|上个周)\s*(?:星期|礼拜)?\s*([一二三四五六日天])/);
+    if (m) return formatDate(addDays(getMondayStart(now), -7 + WEEKDAY_MAP[m[1]]));
+
+    m = expr.match(/(?:这个星期|这星期|本周|这周|这个礼拜|这礼拜)\s*(?:星期|礼拜)?\s*([一二三四五六日天])/);
+    if (m) return formatDate(addDays(getMondayStart(now), WEEKDAY_MAP[m[1]]));
+
+    m = expr.match(/(?:下个星期|下星期|下周|下个礼拜|下礼拜|下个周)\s*(?:星期|礼拜)?\s*([一二三四五六日天])/);
+    if (m) return formatDate(addDays(getMondayStart(now), 7 + WEEKDAY_MAP[m[1]]));
+
+    return '';
+  }
+
+  function resolveRelativeDates(text) {
+    var now = new Date();
+    var out = String(text || '');
+    out = out.replace(/(今天|今日)/g, formatDate(now));
+    out = out.replace(/(明天|明日)/g, formatDate(addDays(now, 1)));
+    out = out.replace(/(昨天|昨日)/g, formatDate(addDays(now, -1)));
+    out = out.replace(/(大前天)/g, formatDate(addDays(now, -3)));
+    out = out.replace(/(前天)/g, formatDate(addDays(now, -2)));
+    out = out.replace(/(大后天)/g, formatDate(addDays(now, 3)));
+    out = out.replace(/(后天)/g, formatDate(addDays(now, 2)));
+    out = out.replace(/(?:上个星期|上星期|上周|上个礼拜|上礼拜|上个周)\s*(?:星期|礼拜)?\s*([一二三四五六日天])/g,
+      function (_, w) { return formatDate(addDays(getMondayStart(now), -7 + WEEKDAY_MAP[w])); });
+    out = out.replace(/(?:这个星期|这星期|本周|这周|这个礼拜|这礼拜)\s*(?:星期|礼拜)?\s*([一二三四五六日天])/g,
+      function (_, w) { return formatDate(addDays(getMondayStart(now), WEEKDAY_MAP[w])); });
+    out = out.replace(/(?:下个星期|下星期|下周|下个礼拜|下礼拜|下个周)\s*(?:星期|礼拜)?\s*([一二三四五六日天])/g,
+      function (_, w) { return formatDate(addDays(getMondayStart(now), 7 + WEEKDAY_MAP[w])); });
+    return out;
   }
 
   /**
    * 规范化日期字符串为 YYYY-MM-DD 格式
+   * @param {string} dateStr 原始日期字符串
+   * @returns {string} 规范化后的日期
    */
   function normalizeDate(dateStr) {
-    if (!dateStr) return '';
+    if (!dateStr || !dateStr.trim()) return '';
 
+    dateStr = dateStr.trim();
+
+    var weekdayDate = resolveWeekdayExpression(dateStr);
+    if (weekdayDate) return weekdayDate;
+
+    // 处理中文相对日期词
+    var now = new Date();
+    if (dateStr === '今天' || dateStr === '今日' || dateStr === '今天') {
+      return getTodayStr();
+    }
+    if (dateStr === '昨天' || dateStr === '昨日') {
+      var y = new Date(now);
+      y.setDate(y.getDate() - 1);
+      return y.getFullYear() + '-' +
+        String(y.getMonth() + 1).padStart(2, '0') + '-' +
+        String(y.getDate()).padStart(2, '0');
+    }
+    if (dateStr === '前天') {
+      var bt = new Date(now);
+      bt.setDate(bt.getDate() - 2);
+      return bt.getFullYear() + '-' +
+        String(bt.getMonth() + 1).padStart(2, '0') + '-' +
+        String(bt.getDate()).padStart(2, '0');
+    }
+    if (dateStr === '明天' || dateStr === '明日') {
+      var tm = new Date(now);
+      tm.setDate(tm.getDate() + 1);
+      return tm.getFullYear() + '-' +
+        String(tm.getMonth() + 1).padStart(2, '0') + '-' +
+        String(tm.getDate()).padStart(2, '0');
+    }
+
+    // 已经是 YYYY-MM-DD 格式
     if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
       return dateStr;
     }
 
-    const now = new Date();
-    const year = now.getFullYear();
+    var year = now.getFullYear();
 
-    let m = dateStr.match(/(\d{1,2})月/);
-    let d = dateStr.match(/(\d{1,2})[日号]/);
+    // 匹配 "M月D日" / "M月D号"
+    var m = dateStr.match(/(\d{1,2})月/);
+    var d = dateStr.match(/(\d{1,2})[日号]/);
     if (m && d) {
       return year + '-' +
         String(parseInt(m[1])).padStart(2, '0') + '-' +
         String(parseInt(d[1])).padStart(2, '0');
     }
 
-    let ymd = dateStr.match(/(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+    // 匹配 YYYY/MM/DD 或 YYYY-MM-DD（含非标准格式如 2026-7-30）
+    var ymd = dateStr.match(/(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
     if (ymd) {
       return ymd[1] + '-' +
         String(parseInt(ymd[2])).padStart(2, '0') + '-' +
         String(parseInt(ymd[3])).padStart(2, '0');
     }
 
-    return dateStr;
+    // 匹配 MM/DD 或 MM-DD
+    var md = dateStr.match(/^(\d{1,2})[\/\-](\d{1,2})$/);
+    if (md) {
+      return year + '-' +
+        String(parseInt(md[1])).padStart(2, '0') + '-' +
+        String(parseInt(md[2])).padStart(2, '0');
+    }
+
+    // 无法识别的格式，返回空字符串（触发上层默认今天）
+    return '';
   }
 
-  // ==================== 降级方案：正则提取 ====================
+  // ==================== 结果解析 ====================
 
   /**
-   * 当 LLM 不可用时，使用正则表达式从文本中提取记账信息
-   * @param {string} text 用户原始输入文本
-   * @returns {Object} 结构化记账数据
+   * 从原始 LLM 输出中健壮地提取 JSON 文本
+   * 支持以下常见脏格式：
+   *   1. ```json ... ``` 或 ``` ... ``` 代码块
+   *   2. 文字前缀 + JSON（"好的，这是结果: {..."）
+   *   3. 文字后缀 + JSON（"{...}，希望帮到你"）
+   *   4. 仅输出数组 [{...}, {...}]
+   *   5. 多 code fence 场景（取第一个包含 { 或 [ 的 fence）
+   * @param {string} raw LLM 原始输出
+   * @returns {string} 候选 JSON 字符串
    */
-  function fallbackParse(text) {
-    const result = {
-      amount: 0,
-      type: 'expense',
-      category: '其他',
-      note: text || '',
-      date: ''
+  function extractJSONFromText(raw) {
+    if (!raw || typeof raw !== 'string') return '';
+    var str = raw;
+
+    // ---- 第一步: 尝试剥离 ```json / ``` ----
+    // 形如 ````json  ...  ``` ` 的 fence （含可能存在的 ~~~ 变体）
+    var fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+    var fences = [];
+    var fm;
+    while ((fm = fenceRegex.exec(str)) !== null) {
+      if (fm[1] && (fm[1].indexOf('{') !== -1 || fm[1].indexOf('[') !== -1)) {
+        fences.push(fm[1].trim());
+      }
+    }
+    if (fences.length > 0) {
+      // 有 JSON fence 时取第一个匹配，最常见
+      _log('检测到 Markdown 代码块 (' + fences.length + ' 个)，使用第一个');
+      str = fences[0];
+    } else {
+      // 无 fence 时回退到原字符串 trim
+      str = str.trim();
+    }
+
+    // ---- 第二步: 从非 JSON 上下文中截取首个 {..} 或 [..] 结构 ----
+    function grabFirstBlock(src, open, close) {
+      var s = src.indexOf(open);
+      if (s === -1) return null;
+      // 简化的括号计数法
+      var depth = 0;
+      var inStr = false;
+      var esc = false;
+      for (var i = s; i < src.length; i++) {
+        var c = src.charAt(i);
+        if (inStr) {
+          if (esc) esc = false;
+          else if (c === '\\') esc = true;
+          else if (c === '"') inStr = false;
+          continue;
+        }
+        if (c === '"') inStr = true;
+        else if (c === open) depth++;
+        else if (c === close) {
+          depth--;
+          if (depth === 0) return src.substring(s, i + 1);
+        }
+      }
+      return null;
+    }
+
+    // 优先尝试数组（多账目场景使用数组），其次尝试对象
+    var candidate = grabFirstBlock(str, '[', ']');
+    if (candidate && candidate.length > 2) {
+      return candidate.trim();
+    }
+    candidate = grabFirstBlock(str, '{', '}');
+    if (candidate) {
+      return candidate.trim();
+    }
+
+    // 都没找到就直接返回原内容，交给 JSON.parse 抛错
+    return str;
+  }
+
+  /**
+   * 清理 LLM 输出中的 Markdown 代码块标记
+   * @deprecated 已被 extractJSONFromText 取代（保留以防外部调用依赖）
+   */
+  function cleanJsonOutput(raw) {
+    return extractJSONFromText(raw);
+  }
+
+  /**
+   * 解析单条记录
+   * @param {Object} parsed 解析后的 JSON 对象
+   * @returns {Object} 规范化后的记账数据
+   */
+  function normalizeType(type) {
+    var s = String(type || '').trim().toLowerCase();
+    if (s.indexOf('income') !== -1 || s.indexOf('收入') !== -1 || s === '收') return 'income';
+    if (s.indexOf('expense') !== -1 || s.indexOf('支出') !== -1 || s.indexOf('花费') !== -1 || s === '支') return 'expense';
+    return '';
+  }
+
+  function parseSingleRecord(parsed) {
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('记录不是有效对象');
+    }
+    // ---- AI 主动返回错误对象时 ----
+    if (parsed.error && !parsed.amount) {
+      throw new Error('AI返回:' + parsed.error);
+    }
+
+    // ---- 字段校验: amount/type/category 三必选 ----
+    var missing = [];
+    if (typeof parsed.amount !== 'number') missing.push('amount(非数字)');
+    else if (parsed.amount <= 0) missing.push('amount(<=0)');
+    if (!parsed.type) missing.push('type');
+    if (!parsed.category) missing.push('category');
+    if (missing.length > 0) {
+      throw new Error('缺少必要字段: ' + missing.join(', ') +
+        '。实际: ' + JSON.stringify(parsed).slice(0, 150));
+    }
+    var recordType = normalizeType(parsed.type);
+    if (!recordType) {
+      throw new Error('type格式不正确（应为 expense/income 或 支出/收入）: ' +
+        JSON.stringify(parsed.type).slice(0, 50));
+    }
+
+    // 日期处理：如果AI未识别到日期，直接默认为今天
+    var recordDate = getTodayStr();
+    if (parsed.date && typeof parsed.date === 'string' && parsed.date.trim()) {
+      var normalized = normalizeDate(parsed.date);
+      if (normalized) {
+        recordDate = normalized;
+      }
+    }
+
+    return {
+      amount: Number(parsed.amount.toFixed(2)),
+      type: recordType,
+      category: parsed.category,
+      note: parsed.note || '',
+      date: recordDate
     };
+  }
 
-    if (!text) return result;
+  /**
+   * 解析 LLM 输出结果
+   * 支持单条记录和多条记录数组
+   * @param {string} rawResult LLM 原始输出
+   * @returns {Object|Array} 结构化记账数据（单条或数组）
+   */
+  function parseLLMResult(rawResult) {
+    var raw = (typeof rawResult === 'string') ? rawResult : (rawResult && rawResult.toString ? rawResult.toString() : '');
 
-    // === 第一步：提取日期 ===
-    const dateMatch = text.match(/(\d{1,2})月(\d{1,2})[日号]/);
-    if (dateMatch) {
-      const now = new Date();
-      result.date = now.getFullYear() + '-' +
-        String(parseInt(dateMatch[1])).padStart(2, '0') + '-' +
-        String(parseInt(dateMatch[2])).padStart(2, '0');
-    }
+    // 先把候选 JSON 提取出来（带代码块清理、脏上下文截取）
+    var jsonStr = extractJSONFromText(raw);
 
-    // === 第二步：判断类型 ===
-    const incomeKeywords = ['收入', '赚', '工资', '奖金', '发了', '到账', '报销', '理财', '利息', '分红', '提现', '稿费'];
-    for (const kw of incomeKeywords) {
-      if (text.includes(kw)) {
-        result.type = 'income';
-        break;
+    var parsed;
+    try {
+      parsed = JSON.parse(jsonStr);
+    } catch (firstErr) {
+      // ---- 二次兜底：尝试简单字符清理 + 重新 parse ----
+      _warn('首次 JSON.parse 失败(' + firstErr.message + ')，尝试清洗后再解析');
+      try {
+        var fixed = jsonStr
+          .replace(/,\s*([\]}])/g, '$1')   // 移除 trailing comma
+          .replace(/[\u201C\u201D]/g, '"')  // 中文引号替换
+          .replace(/[\u2018\u2019]/g, "'");
+        parsed = JSON.parse(fixed);
+      } catch (secondErr) {
+        _err('JSON 解析彻底失败:');
+        _err('  原始输出[:400]:', raw.slice(0, 400));
+        _err('  提取的候选JSON[:400]:', jsonStr.slice(0, 400));
+        throw new Error('AI输出无法解析为JSON，请检查模型是否正确支持JSON输出');
       }
     }
 
-    // === 第三步：智能提取金额 ===
-    // 清理文本中的日期部分，避免把月份当成金额
-    const textNoDate = text.replace(/\d{1,2}月\d{1,2}[日号]/g, '');
-
-    // 策略1：带货币单位的金额（最可靠）
-    // 优先匹配 "XX元"、"XX块"、"XX钱" 等
-    let amountMatch = textNoDate.match(/(\d+(?:\.\d{1,2})?)\s*[元块钱]/);
-    if (amountMatch) {
-      result.amount = parseFloat(amountMatch[1]);
+    // ============================================================
+    // 空数组 [] 场景 = 本次截图中的 bug:
+    //  - 旧代码会走到 "所有记录解析失败"，然后错误地让用户去检查 API 配置
+    //  - 现在我们给出明确的错误，区分"API配置问题"和"AI语义无法提取账目"
+    // ============================================================
+    if (Array.isArray(parsed) && parsed.length === 0) {
+      _warn('LLM 返回空数组 []，表示 AI 无法从当前语句中提取到任何有效账目');
+      _warn('  原始输入上下文:', raw.slice(0, 400));
+      throw new Error('未能识别出有效的账目信息，请重新描述（需要包含金额和消费/收入类型）');
     }
 
-    // 策略2：金额在关键词后面
-    if (!result.amount) {
-      // 收入类关键词后跟的金额
-      const incomePatterns = [
-        /(?:工资|奖金|收入|发了|到账|报销|理财|利息|分红|稿费)[^0-9]{0,10}(\d+(?:\.\d{1,2})?)/,
-        /(?:花了|花了?|消费|支出|花费)[^0-9]{0,5}(\d+(?:\.\d{1,2})?)/
-      ];
-      for (const pat of incomePatterns) {
-        const m = text.match(pat);
-        if (m && parseFloat(m[1]) > 0) {
-          result.amount = parseFloat(m[1]);
-          break;
+    // ---- 数组格式（多账目）----
+    if (Array.isArray(parsed)) {
+      var results = [];
+      var failedItems = [];
+      for (var i = 0; i < parsed.length; i++) {
+        try {
+          results.push(parseSingleRecord(parsed[i]));
+        } catch (e) {
+          failedItems.push({
+            idx: i + 1,
+            reason: e.message,
+            rawItem: JSON.stringify(parsed[i]).slice(0, 200)
+          });
         }
       }
-    }
-
-    // 策略3：找最大的数字（排除明显不是金额的）
-    if (!result.amount) {
-      const allNums = textNoDate.match(/\d+(?:\.\d{1,2})?/g);
-      if (allNums) {
-        let best = 0;
-        for (const numStr of allNums) {
-          const num = parseFloat(numStr);
-          // 排除小于 1 的数字（通常不是金额）
-          if (num >= 1 && num > best) {
-            best = num;
-          }
-        }
-        result.amount = best;
-      }
-    }
-
-    // === 第四步：分类匹配 ===
-    // 注意：顺序很重要！更具体的分类应放在前面
-    const categoryMap = [
-      { pattern: /吃|饭|餐|面|粉|菜|肉|水|果|奶|茶|咖啡|小吃|外卖|饮料|早餐|午餐|晚餐/, category: '餐饮' },
-      { pattern: /医|药|院|体检|牙|健康|挂号|看病|药品|诊所|就诊|门诊/, category: '医疗' },
-      { pattern: /车|地铁|公交|打车|滴滴|出租车|火车|飞机|高铁|加油|停车/, category: '交通' },
-      { pattern: /购|淘宝|京东|拼多多|天猫|衣服|鞋|包|手机|超市|商店|网购|商场|买[^药医]|置办/, category: '购物' },
-      { pattern: /玩|游戏|电影|KTV|酒吧|演唱会|旅游|景点|娱乐|视频|音乐/, category: '娱乐' },
-      { pattern: /房|租|电|水|煤气|物业|装修|家电|家具|房贷|水电/, category: '居住' },
-      { pattern: /学|书|课|培训|考试|班|教育|学费|报名费|课程/, category: '教育' },
-      { pattern: /聚|请客|喝酒|生日|红包|社交|朋友|聚餐|礼物/, category: '社交' },
-      { pattern: /话费|流量|宽带|手机|通讯|充值|运营商|网费/, category: '通讯' }
-    ];
-
-    for (const item of categoryMap) {
-      if (item.pattern.test(text)) {
-        result.category = item.category;
-        break;
-      }
-    }
-
-    // 收入时的分类
-    if (result.type === 'income') {
-      const incomeCategoryMap = [
-        { pattern: /工资|月薪|薪资/, category: '工资' },
-        { pattern: /奖金|奖励|绩效/, category: '奖金' },
-        { pattern: /理财|利息|分红|投资|股票|基金/, category: '理财' },
-        { pattern: /稿费|兼职|外快|额外/, category: '其他收入' }
-      ];
-      for (const item of incomeCategoryMap) {
-        if (item.pattern.test(text)) {
-          result.category = item.category;
-          break;
+      // 输出每条失败项的诊断（便于排查 AI 返回了脏数据的情况）
+      if (failedItems.length > 0) {
+        _warn(failedItems.length + ' 条记录解析失败:');
+        for (var k = 0; k < failedItems.length; k++) {
+          _warn('  第' + failedItems[k].idx + '条:',
+            '原因=', failedItems[k].reason,
+            '原始=', failedItems[k].rawItem);
         }
       }
+      if (results.length === 0) {
+        throw new Error('未能识别出有效的账目信息，请重试或使用手动模式');
+      }
+      return results;
     }
 
-    // === 第五步：生成备注 ===
-    // 去除金额、日期、标点符号，提取关键信息
-    result.note = text
-      .replace(/\d+(?:\.\d{1,2})?\s*[元块钱]?/g, '')
-      .replace(/\d{1,2}月\d{1,2}[日号]/g, '')
-      .replace(/[，。！？、,.!?]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim() || text;
+    // ---- 单条记录格式 ----
+    return parseSingleRecord(parsed);
+  }
 
-    return result;
+  // ==================== 统一入口 ====================
+
+  /**
+   * 解析自然语言记账指令
+   * @param {string} text 用户输入的自然语言文本
+   * @returns {Promise<Object|Array>} 结构化记账数据（单条对象或对象数组）
+   * @throws {Error} 当API调用失败时抛出明确错误
+   */
+  async function parseTransaction(text) {
+    if (!text || !text.trim()) {
+      throw new Error('未识别到语音内容');
+    }
+
+    refreshConfig();
+
+    // 检查是否配置了API
+    if (!CONFIG.apiEndpoint || !CONFIG.apiEndpoint.trim()) {
+      throw new Error('API地址未配置，请在「设置」中填写API地址');
+    }
+    if (!CONFIG.modelName || !CONFIG.modelName.trim()) {
+      throw new Error('模型名称未配置，请在「设置」中填写模型名称');
+    }
+
+    _log('→ [LLM阶段] 开始AI解析，输入文字: "'+text+'"');
+    _log('  使用模型: '+CONFIG.modelName+', API: '+CONFIG.apiEndpoint);
+
+    try {
+      var preparedText = resolveRelativeDates(text);
+      _log('  预处理后文字: "'+preparedText+'"');
+      _log('→ [LLM阶段] 调用云端API中...');
+      var rawResult = await cloudInference(preparedText);
+      _log('← [LLM阶段] LLM返回原始内容(前300字): "'+(rawResult||'').slice(0,300)+'"');
+
+      _log('→ [LLM阶段] 解析JSON结果中...');
+      var result = parseLLMResult(rawResult);
+
+      // 处理结果：单条或多条
+      if (Array.isArray(result)) {
+        _log('✅ [LLM阶段] 多账目解析成功，共' + result.length + '条');
+        for (var i=0; i<result.length; i++) {
+          _log('  第'+(i+1)+'条: ¥'+result[i].amount+' '+result[i].type+' '+result[i].category+' date='+result[i].date);
+        }
+      } else {
+        _log('✅ [LLM阶段] 单账目解析成功: ¥'+result.amount+' '+result.type+' '+result.category+' date='+result.date);
+      }
+
+      return result;
+
+    } catch (error) {
+      _err('❌ [LLM阶段] AI解析失败:', error.message || error);
+      // ============================================================
+      // 错误分类，避免误导用户：
+      //  1. HTTP / API调用问题 → 仍建议检查网络/API配置
+      //  2. 空数组/空账目/脏JSON/字段缺失 → 是语义理解问题，不建议检查API
+      // ============================================================
+      var msg = error.message || '';
+      var isApiIssue = (
+        msg.indexOf('HTTP ') !== -1 ||
+        msg.indexOf('API地址未配置') !== -1 ||
+        msg.indexOf('模型名称未配置') !== -1 ||
+        msg.indexOf('API调用失败') !== -1 ||
+        msg.indexOf('API返回格式异常') !== -1
+      );
+      if (isApiIssue) {
+        throw new Error('AI解析失败：' + error.message +
+          '。请检查API配置（地址、Key、模型名）或网络连接。');
+      }
+      // 语义理解类问题 → 直接抛出原始错误，不要追加"请检查API"
+      throw new Error(error.message || 'AI解析失败，请重新尝试');
+    }
+  }
+
+  /**
+   * 解析图片中的账目信息
+   * @param {string} imageInput 图片 data URL 或 http(s) URL
+   * @returns {Promise<Object|Array>} 结构化记账数据
+   */
+  var lastImageUsedOfflineOCR = false;
+
+  function isGLMConfigured() {
+    return !!(CONFIG.glmVisionApiKey && CONFIG.glmVisionApiKey.trim() &&
+      CONFIG.glmVisionModel && CONFIG.glmVisionModel.trim() &&
+      CONFIG.glmVisionApiEndpoint && CONFIG.glmVisionApiEndpoint.trim());
+  }
+
+  async function tryOfflineOCR(imageInput, reason) {
+    _warn('GLM-4.6V ' + reason + '，尝试离线OCR降级...');
+    var ocrText = '';
+    try {
+      if (!global.OfflineOCRService || !global.OfflineOCRService.isAvailable()) {
+        throw new Error('离线OCR服务不可用，请在Android原生应用中运行');
+      }
+      ocrText = await global.OfflineOCRService.recognizeImage(imageInput);
+    } catch (ocrError) {
+      _err('离线OCR调用失败:', ocrError.message || ocrError);
+      throw new Error('GLM-4.6V ' + reason + '，且离线OCR降级失败：' +
+        (ocrError.message || ocrError));
+    }
+    if (!ocrText || !ocrText.trim()) {
+      throw new Error('GLM-4.6V ' + reason + '，且离线OCR未识别到文字');
+    }
+    _log('→ 离线OCR降级识别文字(前300字): "' + ocrText.slice(0, 300) + '"');
+    try {
+      var textParsed = await parseTransaction(ocrText);
+      lastImageUsedOfflineOCR = true;
+      _log('✅ 离线OCR + AI文本解析成功，共' +
+        (Array.isArray(textParsed) ? textParsed.length : 1) + '条');
+      return textParsed;
+    } catch (aiError) {
+      throw new Error('离线OCR已识别文字，但AI解析失败：' +
+        (aiError.message || aiError));
+    }
+  }
+
+  async function parseImage(imageInput) {
+    lastImageUsedOfflineOCR = false;
+    var input = String(imageInput || '').trim();
+    if (!input) {
+      throw new Error('未选择图片，请重新上传');
+    }
+    if (!/^(data:image\/|https?:\/\/)/i.test(input)) {
+      throw new Error('图片格式无效，请选择 jpg/png/webp 等图片');
+    }
+
+    refreshConfig();
+
+    if (!isGLMConfigured()) {
+      _warn('GLM-4.6V 未配置，直接使用离线OCR降级');
+      return await tryOfflineOCR(input, '未配置');
+    }
+
+    _log('→ [GLM图片阶段] 开始识别图片账目，模型: ' + CONFIG.glmVisionModel);
+
+    try {
+      var rawResult = await cloudImageInference(input);
+      _log('← [GLM图片阶段] 模型返回原始内容(前300字): "' + (rawResult || '').slice(0, 300) + '"');
+
+      var result = parseLLMResult(rawResult);
+      if (Array.isArray(result)) {
+        _log('✅ [GLM图片阶段] 识别成功，共' + result.length + '条');
+      } else {
+        _log('✅ [GLM图片阶段] 识别成功: ¥' + result.amount + ' ' + result.type + ' ' + result.category);
+      }
+      return result;
+    } catch (error) {
+      _err('❌ [GLM图片阶段] 图片识别失败:', error.message || error);
+      var msg = error.message || '';
+      return await tryOfflineOCR(input, '调用失败(' + (msg || '未知错误') + ')');
+    }
   }
 
   // ==================== 导出 API ====================
 
-  global.LLMService = {
-    initLocalEngine: initLocalEngine,
-    parseTransaction: parseTransaction,
-    refreshConfig: refreshConfig,
+  // ============================================================
+  // 【设置页用】测试 LLM 模型连通性
+  // 发送最小请求验证 API 地址/Key/模型名 三者是否正确，不做记账解析
+  // ============================================================
+  async function testLLMConnection() {
+    try {
+      _log('[测试] 开始测试 LLM 模型连接');
+      refreshConfig();
+      if (!CONFIG.apiEndpoint || !CONFIG.apiEndpoint.trim()) {
+        return { ok: false, message: '未配置 API 地址，请在设置中填写。' };
+      }
+      if (!CONFIG.modelName || !CONFIG.modelName.trim()) {
+        return { ok: false, message: '未配置模型名称，请在设置中填写。' };
+      }
+      // 只发一个非常短的 ping 请求（max_tokens=5），不消耗 token
+      var endpoint = CONFIG.apiEndpoint.trim();
+      if (!endpoint.endsWith('/chat/completions')) {
+        endpoint = endpoint.replace(/\/$/, '') + '/chat/completions';
+      }
+      var body = {
+        model: CONFIG.modelName.trim(),
+        messages: [
+          { role: 'system', content: 'You are a ping responder.' },
+          { role: 'user', content: 'Reply with exactly "pong". No extra text.' }
+        ],
+        temperature: 0,
+        max_tokens: 8
+      };
+      var headers = { 'Content-Type': 'application/json' };
+      if (CONFIG.apiKey && CONFIG.apiKey.trim()) {
+        headers['Authorization'] = 'Bearer ' + CONFIG.apiKey.trim();
+      }
 
+      var t0 = Date.now();
+      var resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: headers,
+        body: JSON.stringify(body)
+      });
+      var dt = Date.now() - t0;
+
+      if (!resp.ok) {
+        var errText = '';
+        try { errText = (await resp.text()).slice(0, 200); } catch (e) {}
+        _err('[测试] LLM HTTP ' + resp.status + ': ' + errText);
+        return {
+          ok: false,
+          message: '❌ HTTP ' + resp.status + '：' + (errText || '空响应') +
+            '（耗时 ' + dt + 'ms，检查地址/Key/模型）'
+        };
+      }
+
+      var data = await resp.json();
+      var content = '';
+      try { content = data.choices[0].message.content || ''; } catch (e) {}
+      _log('[测试] LLM 响应成功，耗时 ' + dt + 'ms，模型回文:', JSON.stringify(content).slice(0, 80));
+      return {
+        ok: true,
+        message: '✅ LLM 连接成功！模型回复: "' + (content || '(空)') + '"（耗时 ' + dt + 'ms）。'
+      };
+    } catch (e) {
+      _err('[测试] LLM 连接失败:', e.message || e);
+      return {
+        ok: false,
+        message: '❌ 连接失败：' + (e.message || e) + '（检查API地址/网络/Key）'
+      };
+    }
+  }
+
+  /**
+   * 【API Key 配置页用】测试 GLM-4.6V 图片识别连接
+   */
+  async function testGLMVisionConnection() {
+    try {
+      _log('[测试] 开始测试 GLM-4.6V 图片识别连接');
+      refreshConfig();
+      if (!CONFIG.glmVisionApiKey || !CONFIG.glmVisionApiKey.trim()) {
+        return { ok: false, message: '未配置 GLM-4.6V API Key，请在下方填写。' };
+      }
+      if (!CONFIG.glmVisionModel || !CONFIG.glmVisionModel.trim()) {
+        return { ok: false, message: '未配置图片识别模型名称，请在下方填写。' };
+      }
+      var endpoint = CONFIG.glmVisionApiEndpoint ||
+        'https://open.bigmodel.cn/api/paas/v4/chat/completions';
+      if (!endpoint || !endpoint.trim()) {
+        return { ok: false, message: '未配置图片识别 API 地址，请在下方填写。' };
+      }
+      if (!endpoint.trim().endsWith('/chat/completions')) {
+        endpoint = endpoint.trim().replace(/\/$/, '') + '/chat/completions';
+      }
+
+      var body = {
+        model: (CONFIG.glmVisionModel || 'glm-4.6v-flash').trim(),
+        messages: [
+          { role: 'system', content: 'You are a ping responder.' },
+          { role: 'user', content: 'Reply with exactly "pong". No extra text.' }
+        ],
+        temperature: 0,
+        max_tokens: 8
+      };
+      var headers = {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + CONFIG.glmVisionApiKey.trim()
+      };
+
+      var t0 = Date.now();
+      var resp = await fetch(endpoint.trim(), {
+        method: 'POST',
+        headers: headers,
+        body: JSON.stringify(body)
+      });
+      var dt = Date.now() - t0;
+
+      if (!resp.ok) {
+        var errText = '';
+        try { errText = (await resp.text()).slice(0, 200); } catch (e) { /* ignore */ }
+        _err('[测试] GLM HTTP ' + resp.status + ': ' + errText);
+        return {
+          ok: false,
+          message: '❌ HTTP ' + resp.status + '：' + (errText || '空响应') +
+            '（耗时 ' + dt + 'ms，检查 Key/模型/地址）'
+        };
+      }
+
+      var data = await resp.json();
+      var content = '';
+      try { content = data.choices[0].message.content || ''; } catch (e) { /* ignore */ }
+      _log('[测试] GLM 响应成功，耗时 ' + dt + 'ms，模型回文:', JSON.stringify(content).slice(0, 80));
+      return {
+        ok: true,
+        message: '✅ GLM-4.6V 连接成功！模型回复: "' + (content || '(空)') + '"（耗时 ' + dt + 'ms）。'
+      };
+    } catch (e) {
+      _err('[测试] GLM 连接失败:', e.message || e);
+      return {
+        ok: false,
+        message: '❌ 连接失败：' + (e.message || e) + '（检查 Key/地址/网络）'
+      };
+    }
+  }
+
+  global.LLMService = {
+    parseTransaction: parseTransaction,
+    parseImage: parseImage,
+    refreshConfig: refreshConfig,
+    testLLMConnection: testLLMConnection,
+    testGLMVisionConnection: testGLMVisionConnection,
+
+    /**
+     * 获取当前配置（供UI展示）
+     * @returns {Object}
+     */
     getConfig: function () {
       refreshConfig();
-      return Object.assign({}, CONFIG);
-    },
-
-    isLocalReady: function () {
-      return localEngineReady;
+      return {
+        modelName: CONFIG.modelName,
+        apiEndpoint: CONFIG.apiEndpoint,
+        hasApiKey: !!(CONFIG.apiKey && CONFIG.apiKey.trim())
+      };
     },
 
     /**
-     * 检查 WebLLM 是否可用
+     * 获取图片识别配置状态（供UI展示）
+     */
+    getGLMConfig: function () {
+      refreshConfig();
+      return {
+        modelName: CONFIG.glmVisionModel,
+        apiEndpoint: CONFIG.glmVisionApiEndpoint,
+        hasApiKey: !!(CONFIG.glmVisionApiKey && CONFIG.glmVisionApiKey.trim())
+      };
+    },
+
+    /**
+     * 最近一次图片识别是否使用了离线OCR降级
      * @returns {boolean}
      */
-    isLocalAvailable: function () {
-      return !webLLMUnavailable;
+    wasLastImageFallback: function () {
+      return lastImageUsedOfflineOCR;
     },
 
     /**
-     * 获取 WebLLM 不可用的错误信息
+     * 检查API是否已配置
+     * @returns {boolean}
+     */
+    isConfigured: function () {
+      refreshConfig();
+      return !!(CONFIG.apiEndpoint && CONFIG.apiEndpoint.trim() &&
+        CONFIG.modelName && CONFIG.modelName.trim());
+    },
+
+    /**
+     * 获取今天的日期字符串（供外部使用）
      * @returns {string}
      */
-    getLocalError: function () {
-      return webLLMErrorMsg;
-    },
-
-    /**
-     * 重置 WebLLM 状态（用于重试加载）
-     */
-    resetLocal: function () {
-      webLLMUnavailable = false;
-      webLLMErrorMsg = '';
-      webLLMLoading = false;
-      webLLMModule = null;
-      localEngine = null;
-      localEngineReady = false;
-      isLocalEngineLoading = false;
-      log('已重置本地引擎状态');
-    },
-
-    dispose: function () {
-      localEngine = null;
-      localEngineReady = false;
-      isLocalEngineLoading = false;
-      webLLMModule = null;
-      webLLMUnavailable = false;
-      webLLMErrorMsg = '';
-      log('已释放本地引擎资源');
-    }
+    getTodayStr: getTodayStr
   };
 
-  log('LLMService 已注册');
+  _log('LLMService 已注册（纯云端API模式）');
 
 })(window);

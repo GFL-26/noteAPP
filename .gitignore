@@ -1,5 +1,54 @@
+# 依赖与安装产物
 node_modules/
-*.db
-*.log
-.DS_Store
+
+# IDE / 编辑器 / 系统文件
+.idea/
 .vscode/
+.DS_Store
+Thumbs.db
+*.iml
+
+# 本地配置、密钥与个人资料（禁止上传）
+资源.txt
+local.properties
+**/local.properties
+*.env
+*.env.*
+!.env.example
+*.pem
+*.key
+*.jks
+*.keystore
+google-services.json
+secrets.*
+
+# 构建产物
+build-output/
+dist/
+out/
+*.apk
+*.aab
+*.ap_
+*.aar
+*.dex
+*.class
+*.hprof
+
+# Capacitor / Android 生成目录
+android/.gradle/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/
+android/app/src/main/assets/
+android/app/src/main/res/xml/config.xml
+android/app/src/main/res/xml/capacitor.plugins.json
+
+# Web 同步目录：由 scripts/prepare-web.js 生成
+www/
+
+# 日志与本地数据库
+*.log
+npm-debug.log*
+*.db
+*.sqlite
+*.sqlite3

@@ -46,6 +46,14 @@
     <!-- 某些系统语音服务需要网络连接（云端识别） -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- ===== 数据导出权限 ===== -->
+    <!-- API 28 以下需要写存储权限才能保存到公共下载目录 -->
+    <!-- API 29+ 使用 scoped storage，不需要此权限也可写入 Download 目录 -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
     <!-- ===== 可选：离线语音识别（如果系统支持） ===== -->
     <!-- 大多数国产系统（小米/华为/OPPO/vivo）已预装中文离线包，无需额外声明 -->
 

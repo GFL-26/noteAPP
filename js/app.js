@@ -3,6 +3,97 @@
  * 负责：数据绑定、页面渲染、用户交互、设置管理
  */
 
+// ============================================================
+// 统一日志输出模块 Logger（增强型控制台输出）
+// 作用：
+//   1. 为所有 console 输出统一添加 [时间戳] [标签] 前缀
+//   2. 支持分级（log/warn/error/debug），方便过滤
+//   3. 环形缓冲最近200条日志，便于调试时追溯
+//   4. 生产环境可通过 Logger.silent = true 一键静默
+// ============================================================
+(function (global) {
+  'use strict';
+  var MAX_LOGS = 200;
+  var buffer = [];
+  var tags = {};
+
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+  function timestamp() {
+    var d = new Date();
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + '.' +
+      String(d.getMilliseconds()).padStart(3, '0');
+  }
+  function pushBuffer(level, tag, args) {
+    try {
+      buffer.push({ t: timestamp(), l: level, tag: tag, m: Array.prototype.slice.call(args) });
+      if (buffer.length > MAX_LOGS) buffer.shift();
+    } catch (e) { /* ignore */ }
+  }
+
+  /**
+   * 创建一个带标签的子 logger（每个模块使用自己的标签）
+   * @param {string} tag 标签名，如 'App' / 'Voice' / 'LLM'
+   */
+  function create(tag) {
+    if (tags[tag]) return tags[tag];
+    var prefix = '[' + tag + ']';
+    var t = {
+      tag: tag,
+      silent: false,
+      log: function () {
+        if (t.silent) return;
+        pushBuffer('log', tag, arguments);
+        console.log.apply(console, ['[' + timestamp() + '] ' + prefix].concat(Array.prototype.slice.call(arguments)));
+      },
+      warn: function () {
+        if (t.silent) return;
+        pushBuffer('warn', tag, arguments);
+        console.warn.apply(console, ['[' + timestamp() + '] ' + prefix].concat(Array.prototype.slice.call(arguments)));
+      },
+      error: function () {
+        if (t.silent) return;
+        pushBuffer('error', tag, arguments);
+        console.error.apply(console, ['[' + timestamp() + '] ' + prefix].concat(Array.prototype.slice.call(arguments)));
+      },
+      debug: function () {
+        if (t.silent) return;
+        pushBuffer('debug', tag, arguments);
+        console.debug.apply(console, ['[' + timestamp() + '] ' + prefix].concat(Array.prototype.slice.call(arguments)));
+      }
+    };
+    tags[tag] = t;
+    return t;
+  }
+
+  global.Logger = {
+    create: create,
+    /** 获取最近N条日志（默认全部缓冲） */
+    getLogs: function (n) {
+      return n ? buffer.slice(-n) : buffer.slice();
+    },
+    /** 清空缓冲 */
+    clear: function () { buffer = []; },
+    /** 以易读格式 dump 到控制台 */
+    dump: function () {
+      console.groupCollapsed('%c[Logger] 最近日志（' + buffer.length + '条）',
+        'color:#4f6ef7;font-weight:600');
+      buffer.forEach(function (e) {
+        var style = e.l === 'error' ? 'color:#ff3b30' : (e.l === 'warn' ? 'color:#ff9500' : 'color:#86868b');
+        console.log('%c[' + e.t + '][' + e.l.toUpperCase() + '][' + e.tag + ']',
+          style, e.m.map(function (x) { return typeof x === 'object' ? JSON.stringify(x) : x; }).join(' '));
+      });
+      console.groupEnd();
+    },
+    silent: false
+  };
+})(window);
+// 预置常用模块 logger
+var _logApp = window.Logger.create('App');
+var _logVoice = window.Logger.create('Voice');
+var _logLLM = window.Logger.create('LLM');
+var _logDB = window.Logger.create('DB');
+var _logUI = window.Logger.create('UI');
+
 // ==================== 全局状态 ====================
 let currentExpenseCatId = null;      // 首页当前选中的分类ID
 let currentType = 'expense';         // 首页当前类型 expense|income
@@ -18,54 +109,50 @@ let appManualDate = new Date(); // app.js 独立使用，避免与 app.html 的 
  * 2. 应用用户保存的设置（主题、深色模式等）
  * 3. 渲染所有页面
  * 4. 绑定交互事件
- * 5. 阶段五：检测并下载 SenseVoice 语音模型（如未安装则显示进度条）
+ *
+ * 关键修复：即使数据库初始化失败，也要执行 applySettings 和 bindEvents，
+ * 确保 API 配置能从 localStorage 兜底读取并填充到输入框，
+ * 以及 blur 事件能正常绑定（用户输入的配置能保存到 localStorage）。
  */
 async function initApp() {
+  var dbOk = false;
   try {
     await window.Database.init();
-    console.log('[App] 数据库初始化完成');
-
-    await applySettings();
-    renderHome();
-    renderRecords();
-    renderStats();
-    bindEvents();
-
-    // 阶段四：后台预加载本地 LLM 模型（不阻塞 UI）
-    preloadLocalModelInBackground();
-
-    // 阶段五：检测 SenseVoice 模型，未安装则显示下载进度条
-    // 不 await，让 UI 先渲染，下载在后台进行
-    checkAndDownloadModelOnStartup();
-
-    console.log('[App] 初始化完成');
+    dbOk = true;
+    _logDB.log('数据库初始化完成');
   } catch (err) {
-    console.error('[App] 初始化失败:', err);
+    _logDB.error('数据库初始化失败，将使用 localStorage 兜底模式:', err.message || err);
   }
-}
 
-/**
- * 后台预加载本地 LLM 模型
- * 不阻塞主流程，加载失败不影响正常使用
- */
-function preloadLocalModelInBackground() {
-  if (!window.LLMService || !window.Database) return;
+  // 无论数据库是否成功，都要执行以下操作：
+  // - applySettings: 从数据库或 localStorage 读取配置填充输入框
+  // - bindEvents: 绑定 blur 事件，确保用户输入的配置能保存
   try {
-    const mode = window.Database.getSetting('ai_mode') || 'local';
-    const localReady = window.Database.getSetting('llm_local_ready');
-    if (mode === 'local' && localReady !== '1') {
-      console.log('[AI] 后台预加载本地模型...');
-      window.LLMService.initLocalEngine((text, progress) => {
-        console.log('[AI] 模型加载中:', text, Math.round((progress || 0) * 100) + '%');
-      }).then(() => {
-        console.log('[AI] 本地模型预加载完成');
-      }).catch((e) => {
-        console.warn('[AI] 本地模型预加载失败:', e.message);
-      });
-    }
+    await applySettings();
   } catch (e) {
-    console.warn('[AI] 预加载检测失败:', e);
+    _logApp.error('applySettings 失败:', e.message || e);
   }
+
+  // 渲染页面仅在数据库可用时执行（依赖数据库查询）
+  if (dbOk) {
+    try {
+      renderHome();
+      renderRecords();
+      renderStats();
+    } catch (e) {
+      _logUI.error('页面渲染失败:', e.message || e);
+    }
+  }
+
+  try {
+    bindEvents();
+  } catch (e) {
+    _logApp.error('bindEvents 失败:', e.message || e);
+  }
+
+  _logApp.log('初始化完成（数据库:', dbOk ? '正常' : '不可用，已降级', '）');
+  // 页面加载时注册语音UI清理钩子（修复悬浮窗残留bug）
+  registerVoiceUICleanupHooks();
 }
 
 // ==================== 首页 (pageHome) ====================
@@ -81,10 +168,12 @@ function renderBalanceCard() {
   const currentMonth = window.Database.getCurrentMonth();
   const range = window.Database.getMonthRange(currentMonth);
   const summary = window.Database.getSummary(range.startDate, range.endDate);
-  const balance = window.Database.getCurrentBalance();
+  const netBalance = summary.totalIncome - summary.totalExpense;
+  const sign = netBalance < 0 ? '-' : '';
 
+  document.querySelector('.balance-label').textContent = '本月结余';
   document.querySelector('.balance-amount').innerHTML =
-    `<span class="currency">¥</span>${formatMoney(balance)}`;
+    `${sign}<span class="currency">¥</span>${formatMoney(Math.abs(netBalance))}`;
 
   document.querySelector('.balance-meta').innerHTML = `
     <span>📉 本月支出 ¥${formatMoney(summary.totalExpense)}</span>
@@ -124,15 +213,18 @@ function renderCategoryGrid() {
 
 /** 提交手动记账表单 */
 function submitTransaction() {
+  _logApp.log('👉 用户点击：提交手动记账');
   const amountInput = document.querySelector('#manualArea input[type="number"]');
   const noteInput = document.querySelector('#manualArea textarea');
   const amount = parseFloat(amountInput.value);
 
   if (!amount || amount <= 0 || isNaN(amount)) {
+    _logApp.warn('金额校验失败：'+amountInput.value);
     showToast('请输入有效金额');
     return;
   }
   if (!currentExpenseCatId) {
+    _logApp.warn('未选择分类');
     showToast('请选择分类');
     return;
   }
@@ -141,6 +233,7 @@ function submitTransaction() {
   const now = new Date();
   const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 
+  _logApp.log('→ 写入数据库: ¥'+amount+' '+currentType+' catId='+currentExpenseCatId+' date='+dateStr);
   window.Database.addTransaction({
     amount: amount,
     type: currentType,
@@ -149,6 +242,7 @@ function submitTransaction() {
     record_date: dateStr,
     record_time: timeStr
   });
+  _logApp.log('✅ 手动记账已保存');
 
   // 清空表单
   amountInput.value = '';
@@ -166,76 +260,322 @@ function submitTransaction() {
 
 // 覆盖内联脚本的 manualConfirm，使其真正保存数据
 function manualConfirm() {
+  _logApp.log('👉 manualConfirm 被调用 → 转发到 submitTransaction');
   submitTransaction();
 }
 
 /**
- * 通用日期选择器（兼容 Capacitor WebView）
- * 创建隐藏的 <input type="date">，通过 focus+click 触发原生日期选择器
+ * 通用日期选择器（自定义 UI，兼容 Capacitor WebView）
+ *
+ * 设计原因：
+ *   Android WebView 中 <input type="date"> 的 showPicker() / focus+click
+ *   在多个版本上不可用或静默失败，导致点击日期按钮无反应。
+ *   这里改用纯 HTML/CSS/JS 实现自定义日期选择器，完全不依赖原生 input。
+ *
+ * 支持：
+ *   - 'date' 模式：年-月-日 选择
+ *   - 'month' 模式：年-月 选择
+ *
  * @param {Date} currentDate 当前日期
  * @param {Function} onConfirm 选择完成后的回调，参数为 Date
- * @param {string} mode 'date' 或 'month'，选择日期或月份
+ * @param {string} mode 'date' 或 'month'
  */
 function showDatePicker(currentDate, onConfirm, mode) {
-  const inp = document.createElement('input');
-  inp.type = (mode === 'month') ? 'month' : 'date';
-  // 关键修复：去掉 pointer-events:none，改为可见但极小的样式
-  // pointer-events:none 会阻止某些 Android WebView 弹出日期选择器
-  inp.style.cssText = 'position:fixed;top:0;left:0;opacity:0.01;width:1px;height:1px;border:none;z-index:9999;';
-  const y = currentDate.getFullYear(),
-        m = String(currentDate.getMonth() + 1).padStart(2, '0'),
-        d = String(currentDate.getDate()).padStart(2, '0');
-  inp.value = (mode === 'month') ? `${y}-${m}` : `${y}-${m}-${d}`;
-  document.body.appendChild(inp);
+  // 移除已存在的选择器（避免重复）
+  const existing = document.getElementById('__customDatePickerOverlay');
+  if (existing) existing.parentNode.removeChild(existing);
 
-  // 标记是否已触发，避免重复处理
-  let handled = false;
+  const isMonthMode = (mode === 'month');
+  const today = new Date();
+  // 复制一份，避免修改外部传入的 Date 对象
+  const selectedDate = new Date(currentDate);
+  if (isNaN(selectedDate.getTime())) {
+    selectedDate.setTime(today.getTime());
+  }
+  // 临时显示用的年月（选择月份时不显示日）
+  let viewYear = selectedDate.getFullYear();
+  let viewMonth = selectedDate.getMonth();
 
-  // 尝试多种方式触发日期选择器（兼容不同 WebView）
-  // Android WebView 中 showPicker 可能不可用或抛异常，需多级降级
-  try {
-    if (typeof inp.showPicker === 'function') {
-      inp.showPicker();
-    } else {
-      throw new Error('showPicker not available');
+  // ===== 创建遮罩层 =====
+  const overlay = document.createElement('div');
+  overlay.id = '__customDatePickerOverlay';
+  overlay.style.cssText = [
+    'position:fixed', 'top:0', 'left:0', 'right:0', 'bottom:0',
+    'background:rgba(0,0,0,0.5)', 'z-index:10000',
+    'display:flex', 'align-items:flex-end', 'justify-content:center',
+    'font-family:-apple-system,"Inter","Noto Sans SC",system-ui,sans-serif'
+  ].join(';');
+
+  // ===== 创建选择器面板 =====
+  const panel = document.createElement('div');
+  panel.style.cssText = [
+    'background:#fff', 'width:100%', 'max-width:420px',
+    'border-radius:16px 16px 0 0', 'padding:16px 16px 24px',
+    'box-shadow:0 -4px 24px rgba(0,0,0,0.15)', 'user-select:none',
+    'animation:datePickerSlideUp 0.25s ease-out'
+  ].join(';');
+
+  // 添加动画样式（一次性）
+  if (!document.getElementById('__datePickerStyle')) {
+    const styleEl = document.createElement('style');
+    styleEl.id = '__datePickerStyle';
+    styleEl.textContent = '@keyframes datePickerSlideUp{from{transform:translateY(100%)}to{transform:translateY(0)}}';
+    document.head.appendChild(styleEl);
+  }
+
+  // ===== 顶部：标题 + 关闭按钮 =====
+  const header = document.createElement('div');
+  header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;padding:0 4px 12px;';
+  const title = document.createElement('div');
+  title.style.cssText = 'font-size:16px;font-weight:600;color:#1d1d1f;';
+  title.textContent = isMonthMode ? '选择月份' : '选择日期';
+  const closeBtn = document.createElement('button');
+  closeBtn.textContent = '✕';
+  closeBtn.style.cssText = 'background:none;border:none;font-size:18px;color:#86868b;cursor:pointer;padding:4px 8px;';
+  closeBtn.onclick = function() { closePicker(); };
+  header.appendChild(title);
+  header.appendChild(closeBtn);
+  panel.appendChild(header);
+
+  // ===== 月份导航 =====
+  const nav = document.createElement('div');
+  nav.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;';
+  const prevBtn = document.createElement('button');
+  prevBtn.innerHTML = '‹';
+  prevBtn.style.cssText = 'width:36px;height:36px;border-radius:50%;border:none;background:#f5f5f7;color:#1d1d1f;font-size:22px;cursor:pointer;';
+  const navText = document.createElement('div');
+  navText.style.cssText = 'font-size:15px;font-weight:600;color:#1d1d1f;cursor:pointer;';
+  const nextBtn = document.createElement('button');
+  nextBtn.innerHTML = '›';
+  nextBtn.style.cssText = 'width:36px;height:36px;border-radius:50%;border:none;background:#f5f5f7;color:#1d1d1f;font-size:22px;cursor:pointer;';
+  nav.appendChild(prevBtn);
+  nav.appendChild(navText);
+  nav.appendChild(nextBtn);
+  panel.appendChild(nav);
+
+  // ===== 日期网格容器（month 模式只显示月份网格） =====
+  const gridWrap = document.createElement('div');
+  gridWrap.style.cssText = 'overflow:hidden;';
+  panel.appendChild(gridWrap);
+
+  // ===== 底部按钮 =====
+  const btnRow = document.createElement('div');
+  btnRow.style.cssText = 'display:flex;gap:8px;margin-top:16px;';
+  const todayBtn = document.createElement('button');
+  todayBtn.textContent = '今天';
+  todayBtn.style.cssText = 'flex:1;padding:10px;border:1.5px solid #e5e5ea;border-radius:10px;background:#fff;color:#1d1d1f;font-size:14px;font-weight:500;cursor:pointer;';
+  const confirmBtn = document.createElement('button');
+  confirmBtn.textContent = '确定';
+  confirmBtn.style.cssText = 'flex:1;padding:10px;border:none;border-radius:10px;background:#4f6ef7;color:#fff;font-size:14px;font-weight:600;cursor:pointer;';
+  btnRow.appendChild(todayBtn);
+  btnRow.appendChild(confirmBtn);
+  panel.appendChild(btnRow);
+
+  overlay.appendChild(panel);
+  document.body.appendChild(overlay);
+
+  // ===== 渲染函数 =====
+  function renderNav() {
+    navText.textContent = viewYear + '年' + (viewMonth + 1) + '月';
+  }
+
+  function renderDateGrid() {
+    gridWrap.innerHTML = '';
+    // 星期表头
+    const weekHeader = document.createElement('div');
+    weekHeader.style.cssText = 'display:grid;grid-template-columns:repeat(7,1fr);gap:2px;margin-bottom:6px;';
+    ['日', '一', '二', '三', '四', '五', '六'].forEach(function(w) {
+      const cell = document.createElement('div');
+      cell.textContent = w;
+      cell.style.cssText = 'text-align:center;font-size:12px;color:#86868b;font-weight:600;padding:4px 0;';
+      weekHeader.appendChild(cell);
+    });
+    gridWrap.appendChild(weekHeader);
+
+    // 计算当月第一天是周几
+    const firstDay = new Date(viewYear, viewMonth, 1).getDay();
+    const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+    // 上月末尾几天（用于填充前置空格）
+    const prevDaysInMonth = new Date(viewYear, viewMonth, 0).getDate();
+
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(7,1fr);gap:2px;';
+
+    // 前置日期（上月末尾）
+    for (let i = firstDay - 1; i >= 0; i--) {
+      const day = prevDaysInMonth - i;
+      grid.appendChild(makeDayCell(day, true));
     }
-  } catch (e) {
-    // 降级方案 1：focus + click
-    try {
-      inp.focus();
-      inp.click();
-    } catch (e2) {
-      // 降级方案 2：使用 setTimeout 延迟触发
-      setTimeout(function() {
-        try { inp.focus(); inp.click(); } catch(e3) {}
-      }, 100);
+    // 当月日期
+    for (let day = 1; day <= daysInMonth; day++) {
+      grid.appendChild(makeDayCell(day, false));
+    }
+    // 后置日期（补齐 42 格 = 6 行）
+    const totalCells = firstDay + daysInMonth;
+    const remaining = (7 - (totalCells % 7)) % 7;
+    for (let day = 1; day <= remaining; day++) {
+      grid.appendChild(makeDayCell(day, true));
+    }
+
+    gridWrap.appendChild(grid);
+  }
+
+  function makeDayCell(day, isOtherMonth) {
+    const cell = document.createElement('div');
+    cell.textContent = day;
+    cell.style.cssText = [
+      'text-align:center', 'font-size:14px', 'padding:8px 0',
+      'border-radius:8px', 'cursor:pointer', 'transition:background 0.15s'
+    ].join(';');
+    if (isOtherMonth) {
+      cell.style.color = '#aeaeb2';
+    } else {
+      cell.style.color = '#1d1d1f';
+    }
+    // 当前选中日期高亮
+    const cellDate = new Date(viewYear, viewMonth, day);
+    if (!isOtherMonth &&
+        cellDate.getFullYear() === selectedDate.getFullYear() &&
+        cellDate.getMonth() === selectedDate.getMonth() &&
+        cellDate.getDate() === selectedDate.getDate()) {
+      cell.style.background = '#4f6ef7';
+      cell.style.color = '#fff';
+      cell.style.fontWeight = '600';
+    }
+    // 今天标记
+    if (!isOtherMonth &&
+        cellDate.getFullYear() === today.getFullYear() &&
+        cellDate.getMonth() === today.getMonth() &&
+        cellDate.getDate() === today.getDate()) {
+      if (cell.style.background !== '#4f6ef7') {
+        cell.style.border = '1.5px solid #4f6ef7';
+      }
+    }
+    if (!isOtherMonth) {
+      cell.onmouseenter = function() {
+        if (cell.style.background !== '#4f6ef7') cell.style.background = '#f5f5f7';
+      };
+      cell.onmouseleave = function() {
+        if (cell.style.background !== 'rgb(79, 110, 247)') cell.style.background = 'transparent';
+      };
+      cell.onclick = function() {
+        selectedDate.setFullYear(viewYear);
+        selectedDate.setMonth(viewMonth);
+        selectedDate.setDate(day);
+        renderDateGrid();
+      };
+    }
+    return cell;
+  }
+
+  function renderMonthGrid() {
+    gridWrap.innerHTML = '';
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px;';
+    const monthNames = ['1月', '2月', '3月', '4月', '5月', '6月',
+                        '7月', '8月', '9月', '10月', '11月', '12月'];
+    monthNames.forEach(function(name, idx) {
+      const cell = document.createElement('div');
+      cell.textContent = name;
+      cell.style.cssText = [
+        'text-align:center', 'font-size:14px', 'padding:14px 0',
+        'border-radius:10px', 'cursor:pointer', 'transition:background 0.15s'
+      ].join(';');
+      // 当前选中年月高亮
+      if (viewYear === selectedDate.getFullYear() && idx === selectedDate.getMonth()) {
+        cell.style.background = '#4f6ef7';
+        cell.style.color = '#fff';
+        cell.style.fontWeight = '600';
+      } else {
+        cell.style.color = '#1d1d1f';
+        cell.onmouseenter = function() { cell.style.background = '#f5f5f7'; };
+        cell.onmouseleave = function() { cell.style.background = 'transparent'; };
+      }
+      cell.onclick = function() {
+        selectedDate.setFullYear(viewYear);
+        selectedDate.setMonth(idx);
+        selectedDate.setDate(1);
+        // 月份选择后直接确认关闭
+        confirmSelection();
+      };
+      grid.appendChild(cell);
+    });
+    gridWrap.appendChild(grid);
+  }
+
+  function render() {
+    renderNav();
+    if (isMonthMode) {
+      renderMonthGrid();
+    } else {
+      renderDateGrid();
     }
   }
 
-  inp.addEventListener('change', () => {
-    if (handled) return;
-    handled = true;
-    if (inp.value) {
-      const dt = new Date(inp.value + (mode === 'month' ? '-01' : 'T00:00:00'));
-      if (!isNaN(dt.getTime())) {
-        onConfirm(dt);
-      }
+  // ===== 导航事件 =====
+  prevBtn.onclick = function() {
+    if (isMonthMode) {
+      viewYear--;
+    } else {
+      viewMonth--;
+      if (viewMonth < 0) { viewMonth = 11; viewYear--; }
     }
-    if (inp.parentNode) document.body.removeChild(inp);
+    render();
+  };
+  nextBtn.onclick = function() {
+    if (isMonthMode) {
+      viewYear++;
+    } else {
+      viewMonth++;
+      if (viewMonth > 11) { viewMonth = 0; viewYear++; }
+    }
+    render();
+  };
+  // 月份模式下点击标题可切换年份选择（简化为：点击标题直接前/后切年）
+  navText.onclick = function() {
+    if (isMonthMode) {
+      // 不做复杂切换，仅显示提示
+    }
+  };
+
+  // ===== 底部按钮事件 =====
+  todayBtn.onclick = function() {
+    selectedDate.setTime(today.getTime());
+    viewYear = today.getFullYear();
+    viewMonth = today.getMonth();
+    render();
+  };
+  confirmBtn.onclick = function() {
+    confirmSelection();
+  };
+
+  function confirmSelection() {
+    if (onConfirm) {
+      // 月份模式下，日期设为1号
+      if (isMonthMode) {
+        selectedDate.setDate(1);
+      }
+      onConfirm(new Date(selectedDate));
+    }
+    closePicker();
+  }
+
+  function closePicker() {
+    if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+  }
+
+  // 点击遮罩外部关闭
+  overlay.addEventListener('click', function(e) {
+    if (e.target === overlay) closePicker();
   });
 
-  // 点击外部关闭时清理（增加延迟避免与 change 冲突）
-  inp.addEventListener('blur', () => {
-    setTimeout(() => {
-      if (!handled && inp.parentNode) {
-        document.body.removeChild(inp);
-      }
-    }, 500);
-  });
+  // 初始渲染
+  render();
 }
 
 // 覆盖内联脚本的 pickManualDate，使用独立的 appManualDate 变量
 function pickManualDate() {
+  _logApp.log('👉 用户点击：选择手动记账日期');
   showDatePicker(appManualDate, function(dt) {
     appManualDate = dt;
     const today = new Date();
@@ -244,6 +584,7 @@ function pickManualDate() {
     } else {
       document.getElementById('manualDateBtn').textContent = `📅 ${dt.getFullYear()}年${dt.getMonth()+1}月${dt.getDate()}日`;
     }
+    _logApp.log('  手动日期已选: '+formatDateYYYYMMDD(dt));
   }, 'date');
 }
 
@@ -266,8 +607,8 @@ function renderRecords() {
     if (t.type === 'expense') { dayExpense += t.amount; dayCount++; }
   });
 
-  document.querySelector('.daily-total').textContent = `¥${formatMoney(dayExpense)}`;
-  document.querySelector('.daily-count').textContent = `${transactions.length}笔`;
+  document.querySelector('.daily-total').textContent = `📉 今日支出 ¥${formatMoney(dayExpense)}`;
+  document.querySelector('.daily-count').textContent = `${dayCount}笔`;
 
   // 与前一天对比
   const prevDate = new Date(currentRecordDate);
@@ -350,28 +691,43 @@ function renderCatMini(transactions) {
   `).join('');
 }
 
-/** 渲染本周趋势图（Canvas，基于真实数据） */
+/** 渲染周支出趋势图（以记录页当前日期所在周为准） */
 function renderWeekChart() {
+  const anchor = currentRecordDate || new Date();
   const today = new Date();
+  const dayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const monday = new Date(anchor);
+  monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+  const sunday = new Date(monday);
+  sunday.setDate(sunday.getDate() + 6);
+  const todayStr = formatDateYYYYMMDD(today);
+
   const weekData = [];
   const weekDays = [];
 
-  for (let i = 6; i >= 0; i--) {
-    const d = new Date(today);
-    d.setDate(d.getDate() - i);
+  for (let i = 0; i < 7; i++) {
+    const d = new Date(monday);
+    d.setDate(d.getDate() + i);
     const dateStr = formatDateYYYYMMDD(d);
     const trans = window.Database.getTransactionsByDate(dateStr);
     let expense = 0;
     trans.forEach(t => { if (t.type === 'expense') expense += t.amount; });
     weekData.push(expense);
-    const dayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-    weekDays.push(i === 0 ? '今天' : dayNames[d.getDay()]);
+    weekDays.push(dateStr === todayStr ? '今天' : dayNames[d.getDay()]);
+  }
+
+  const titleEl = document.getElementById('weekTrendTitle');
+  if (titleEl) {
+    const isCurrentWeek = todayStr >= formatDateYYYYMMDD(monday) && todayStr <= formatDateYYYYMMDD(sunday);
+    titleEl.textContent = (isCurrentWeek ? '📊 本周支出趋势' : '📊 周支出趋势') +
+      ' · ' + formatDateYYYYMMDD(monday) + ' ~ ' + formatDateYYYYMMDD(sunday);
   }
 
   const cv = document.getElementById('weekChart');
   const container = cv.parentElement;
-  const cw = Math.max(container.clientWidth - 24, 280);
-  cv.width = cw * 2; cv.height = 140;
+  const cw = Math.max(container.clientWidth - 24, 0);
+  cv.style.maxWidth = '100%';
+  cv.width = Math.max(cw * 2, 280); cv.height = 140;
   const w = cv.width, h = cv.height;
   const ctx = cv.getContext('2d');
   const pt = { t: 4, b: 10, l: 24, r: 8 };
@@ -577,15 +933,15 @@ function drawBreakdownChart(catSummary) {
 async function applySettings() {
   const settings = window.Database.getAllSettings();
 
-  // 深色模式
+  // 深色模式（重置后 settings.theme_mode 为空，默认使用 light）
   const isDark = settings.theme_mode === 'dark' ||
     (settings.theme_mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  if (isDark) {
-    document.body.classList.add('dark');
-    document.getElementById('darkModeToggle').classList.add('on');
-  }
+  // 关键修复：无论是否有设置值，都要显式设置 UI 状态
+  document.body.classList.toggle('dark', isDark);
+  var darkToggle = document.getElementById('darkModeToggle');
+  if (darkToggle) darkToggle.classList.toggle('on', isDark);
 
-  // 主题配色
+  // 主题配色（重置后默认 blue）
   const themeColor = settings.theme_color || 'blue';
   applyThemeColor(themeColor);
   const colorMap = { 'blue': 0, 'green': 1, 'purple': 2 };
@@ -593,17 +949,39 @@ async function applySettings() {
     el.classList.toggle('active', idx === (colorMap[themeColor] || 0));
   });
 
-  // AI 模式
-  const aiMode = settings.ai_mode || 'local';
-  if (aiMode === 'cloud') {
-    document.getElementById('aiModeToggle').classList.add('on');
-  }
-  updateAIModeUI(aiMode === 'cloud');
+  // API 配置填充：从数据库或 localStorage 兜底读取
+  // 关键：这些值可能来自 localStorage（当数据库不可用时），确保配置不丢失
+  var modelNameEl = document.getElementById('modelName');
+  if (modelNameEl) modelNameEl.value = settings.llm_model_name || '';
+  var apiKeyEl = document.getElementById('apiKeyInput');
+  if (apiKeyEl) apiKeyEl.value = settings.llm_api_key || '';
+  var apiUrlEl = document.getElementById('apiUrlInput');
+  if (apiUrlEl) apiUrlEl.value = settings.llm_api_endpoint || 'https://api.openai.com/v1';
 
-  // API 配置
-  document.getElementById('modelName').value = settings.llm_model_name || '';
-  document.getElementById('apiKeyInput').value = settings.llm_api_key || '';
-  document.getElementById('apiUrlInput').value = settings.llm_api_endpoint || 'http://localhost:11434/v1';
+  // 百度语音API配置
+  var baiduApiKey = document.getElementById('baiduApiKey');
+  if (baiduApiKey) baiduApiKey.value = settings.baidu_api_key || '';
+  var baiduSecretKey = document.getElementById('baiduSecretKey');
+  if (baiduSecretKey) baiduSecretKey.value = settings.baidu_secret_key || '';
+
+  // GLM-4.6V 图片识别配置
+  var glmVisionModel = document.getElementById('glmVisionModel');
+  if (glmVisionModel) glmVisionModel.value = settings.glm_vision_model || 'glm-4.6v-flash';
+  var glmVisionApiKey = document.getElementById('glmVisionApiKey');
+  if (glmVisionApiKey) glmVisionApiKey.value = settings.glm_vision_api_key || '';
+  var glmVisionApiEndpoint = document.getElementById('glmVisionApiEndpoint');
+  if (glmVisionApiEndpoint) {
+    glmVisionApiEndpoint.value = settings.glm_vision_api_endpoint ||
+      'https://open.bigmodel.cn/api/paas/v4/chat/completions';
+  }
+
+  _logApp.log('[Settings] 配置已加载:',
+    'model=', settings.llm_model_name ? '已填' : '空',
+    'apiKey=', settings.llm_api_key ? '已填' : '空',
+    'baiduKey=', settings.baidu_api_key ? '已填' : '空',
+    'baiduSecret=', settings.baidu_secret_key ? '已填' : '空',
+    'glmVisionKey=', settings.glm_vision_api_key ? '已填' : '空'
+  );
 }
 
 /** 应用主题配色到 CSS 变量 */
@@ -620,32 +998,84 @@ function applyThemeColor(color) {
   root.style.setProperty('--primary-dark', c.primaryDark);
 }
 
-/** 更新AI模式UI状态 */
-function updateAIModeUI(isCloud) {
-  const modelInput = document.getElementById('modelName');
-  const apiKey = document.getElementById('apiKeyInput');
-  const apiUrl = document.getElementById('apiUrlInput');
-  const desc = document.getElementById('aiModeDesc');
+/**
+ * 检查AI记账所需的API是否至少有一种可用
+ * 可选方案：
+ *  1. AI模型（名称+Key） + 百度语音识别（Key+Secret）用于语音记账
+ *  2. GLM-4.6V 图片识别 Key/模型/地址用于图片记账
+ * @returns {{ready:boolean, missing:string[]}} 检查结果
+ */
+function checkAIReady() {
+  var missing = [];
 
-  if (isCloud) {
-    desc.textContent = '当前使用云端模型';
-    modelInput.disabled = false; apiKey.disabled = false; apiUrl.disabled = false;
-  } else {
-    desc.textContent = '当前使用本地模型（Ollama）';
-    modelInput.disabled = true; apiKey.disabled = true; apiUrl.disabled = true;
+  // 1. 检查AI模型API配置（语音记账）
+  var llmApiKey = '';
+  var llmModel = '';
+  try {
+    llmApiKey = window.Database.getSetting('llm_api_key') || '';
+    llmModel = window.Database.getSetting('llm_model_name') || '';
+  } catch (e) { /* 数据库未就绪 */ }
+
+  // 2. 检查百度语音识别配置（语音记账）
+  var baiduKey = '';
+  var baiduSecret = '';
+  try {
+    baiduKey = window.Database.getSetting('baidu_api_key') || '';
+    baiduSecret = window.Database.getSetting('baidu_secret_key') || '';
+  } catch (e) { /* 数据库未就绪 */ }
+
+  // 3. 检查 GLM-4.6V 图片识别配置（图片记账）
+  var glmVisionKey = '';
+  var glmVisionModel = '';
+  var glmVisionEndpoint = '';
+  try {
+    glmVisionKey = window.Database.getSetting('glm_vision_api_key') || '';
+    glmVisionModel = window.Database.getSetting('glm_vision_model') || '';
+    glmVisionEndpoint = window.Database.getSetting('glm_vision_api_endpoint') || '';
+  } catch (e) { /* 数据库未就绪 */ }
+
+  var voiceReady = !!(llmModel && llmApiKey && baiduKey && baiduSecret);
+  var imageReady = !!(glmVisionKey && glmVisionModel && glmVisionEndpoint);
+
+  if (!voiceReady && !imageReady) {
+    missing.push('AI 语音记账配置（模型名称/Key + 百度语音 Key/Secret）');
+    missing.push('或 GLM-4.6V 图片识别 Key');
   }
+
+  return { ready: missing.length === 0, missing: missing };
 }
 
-// ==================== 覆盖内联脚本函数 ====================
+/**
+ * 尝试切换到AI模式，如果API未配置则弹窗提醒并返回false
+ * @returns {boolean} 是否成功进入AI模式
+ */
+function tryEnterAIMode() {
+  var check = checkAIReady();
+  _logLLM.log('tryEnterAIMode called, ready:', check.ready, 'missing:', JSON.stringify(check.missing));
+  if (!check.ready) {
+    // 弹窗提醒用户缺少哪些配置
+    var msg = '⚠️ 无法进入AI记账模式\n\n';
+    msg += '以下配置尚未完成：\n';
+    for (var i = 0; i < check.missing.length; i++) {
+      msg += '  • ' + check.missing[i] + '\n';
+    }
+    msg += '\n请到「设置」-「API Key 配置」中完成对应配置后重试。';
+    alert(msg);
+    return false;
+  }
+  return true;
+}
 
 /** 记录页日期导航 */
 function shiftRecordDate(delta) {
+  _logApp.log('👉 用户点击：记录页日期 '+(delta<0?'上一天':'下一天'));
   currentRecordDate.setDate(currentRecordDate.getDate() + delta);
   renderRecords();
 }
 
 /** 记录页：点击日期文本弹出日期选择器 */
 function pickRecordDate() {
+  _logApp.log('👉 用户点击：选择记录页日期');
   showDatePicker(currentRecordDate, function(dt) {
     currentRecordDate = dt;
     renderRecords();
@@ -654,12 +1084,14 @@ function pickRecordDate() {
 
 /** 统计页月份导航 */
 function shiftStatsDate(delta) {
+  _logApp.log('👉 用户点击：统计页月份 '+(delta<0?'上一月':'下一月'));
   currentStatsMonth.setMonth(currentStatsMonth.getMonth() + delta);
   renderStats();
 }
 
 /** 统计页：点击月份文本弹出月份选择器 */
 function pickStatsDate() {
+  _logApp.log('👉 用户点击：选择统计页月份');
   showDatePicker(currentStatsMonth, function(dt) {
     currentStatsMonth = dt;
     renderStats();
@@ -669,45 +1101,18 @@ function pickStatsDate() {
 /** 深色模式切换 */
 function toggleDarkMode() {
   const isDark = document.getElementById('darkModeToggle').classList.toggle('on');
+  _logApp.log('👉 用户点击：切换深色模式 → '+ (isDark?'dark':'light'));
   document.body.classList.toggle('dark');
   window.Database.setSetting('theme_mode', isDark ? 'dark' : 'light');
 }
 
 /** 主题配色选择 */
 function selectTheme(el, color) {
+  _logApp.log('👉 用户点击：切换主题配色 → '+color);
   document.querySelectorAll('.theme-option').forEach(x => x.classList.remove('active'));
   el.classList.add('active');
   applyThemeColor(color);
   window.Database.setSetting('theme_color', color);
-}
-
-/** AI 模式切换（本地/云端） - 阶段四增强版 */
-async function toggleAIMode() {
-  const isCloud = document.getElementById('aiModeToggle').classList.toggle('on');
-  const mode = isCloud ? 'cloud' : 'local';
-
-  // 保存设置到数据库
-  window.Database.setSetting('ai_mode', mode);
-  updateAIModeUI(isCloud);
-
-  // 同步到 LLM 服务
-  if (window.LLMService) {
-    window.LLMService.refreshConfig();
-  }
-
-  // 切换到本地模式时，触发模型预加载
-  if (!isCloud && window.LLMService) {
-    const desc = document.getElementById('aiModeDesc');
-    try {
-      await window.LLMService.initLocalEngine((text, progress) => {
-        if (desc) desc.textContent = text + ' ' + Math.round((progress || 0) * 100) + '%';
-      });
-      if (desc) desc.textContent = '✅ 本地模型已就绪';
-    } catch (e) {
-      if (desc) desc.textContent = '⚠️ 本地模型加载失败（将使用降级方案）';
-      console.warn('本地模型加载失败:', e);
-    }
-  }
 }
 
 // ==================== 事件绑定 ====================
@@ -723,16 +1128,212 @@ function bindEvents() {
     });
   });
 
-  // API 配置输入监听
-  document.getElementById('modelName').addEventListener('change', (e) => {
-    window.Database.setSetting('llm_model_name', e.target.value);
+  // AI API 配置输入监听
+  // 关键修复：Android WebView 中 'change' 事件不可靠（需失焦+值变化才触发），
+  // 改用 'blur'（失焦即保存）双保险，确保用户输入的 API 配置一定能保存。
+  // setSetting 内部会同时写入数据库和 localStorage（兜底），即使数据库
+  // 初始化失败，配置也不会丢失。
+  function bindBlurSave(elId, settingKey) {
+    var el = document.getElementById(elId);
+    if (!el) return;
+    el.addEventListener('blur', function(e) {
+      try {
+        window.Database.setSetting(settingKey, e.target.value);
+        _logApp.log('[Settings] blur 保存:', settingKey, '=', e.target.value ? '已填' : '空');
+      } catch (err) {
+        _logApp.error('[Settings] blur 保存失败:', settingKey, err.message || err);
+      }
+    });
+  }
+  bindBlurSave('modelName', 'llm_model_name');
+  bindBlurSave('apiKeyInput', 'llm_api_key');
+  bindBlurSave('apiUrlInput', 'llm_api_endpoint');
+  bindBlurSave('baiduApiKey', 'baidu_api_key');
+  bindBlurSave('baiduSecretKey', 'baidu_secret_key');
+  bindBlurSave('glmVisionModel', 'glm_vision_model');
+  bindBlurSave('glmVisionApiKey', 'glm_vision_api_key');
+  bindBlurSave('glmVisionApiEndpoint', 'glm_vision_api_endpoint');
+}
+
+/**
+ * 保存所有设置页面的输入框值到数据库
+ * 在设置面板关闭时调用，作为 blur 事件的兜底保障，
+ * 确保即使用户直接关闭面板（未触发 blur），配置也不会丢失。
+ */
+function saveAllSettingsInputs() {
+  try {
+    var modelName = document.getElementById('modelName');
+    var apiKey = document.getElementById('apiKeyInput');
+    var apiUrl = document.getElementById('apiUrlInput');
+    var baiduKey = document.getElementById('baiduApiKey');
+    var baiduSecret = document.getElementById('baiduSecretKey');
+    var glmVisionModel = document.getElementById('glmVisionModel');
+    var glmVisionApiKey = document.getElementById('glmVisionApiKey');
+    var glmVisionApiEndpoint = document.getElementById('glmVisionApiEndpoint');
+
+    if (modelName) window.Database.setSetting('llm_model_name', modelName.value);
+    if (apiKey) window.Database.setSetting('llm_api_key', apiKey.value);
+    if (apiUrl) window.Database.setSetting('llm_api_endpoint', apiUrl.value);
+    if (baiduKey) window.Database.setSetting('baidu_api_key', baiduKey.value);
+    if (baiduSecret) window.Database.setSetting('baidu_secret_key', baiduSecret.value);
+    if (glmVisionModel) window.Database.setSetting('glm_vision_model', glmVisionModel.value);
+    if (glmVisionApiKey) window.Database.setSetting('glm_vision_api_key', glmVisionApiKey.value);
+    if (glmVisionApiEndpoint) window.Database.setSetting('glm_vision_api_endpoint', glmVisionApiEndpoint.value);
+
+    _logApp.log('[Settings] 所有配置已保存到数据库');
+  } catch (err) {
+    _logApp.error('[Settings] 保存配置失败:', err.message || err);
+  }
+}
+
+/**
+ * ============================================================
+ * 语音UI清理核心（修复悬浮窗退出页面后不消失的bug）
+ * 关键问题：当用户在录音中/识别中退出AI页面（切换模式/滑动页面/打开设置），
+ *          voicePulse、voicePartial、voiceLoadingOverlay 三个悬浮层不会自动消失，
+ *          导致"悬浮窗悬在屏幕上方"的严重视觉bug。
+ * 修复方案：提供统一的 cleanupVoiceUI() 函数，并在以下入口钩子中调用：
+ *   1. 切换手动/AI模式（离开AI模式必须清理）
+ *   2. 首页水平滑动，离开 pageHome（page index !== 0）
+ *   3. 打开设置面板（settings-overlay）
+ *   4. 显式 cancelRecording() 以丢弃任何进行中的录音任务
+ * ============================================================
+ */
+function cleanupVoiceUI() {
+  try {
+    // 1. 隐藏所有语音悬浮层
+    var pulse = document.getElementById('voicePulse');
+    if (pulse) pulse.classList.remove('show');
+    var partial = document.getElementById('voicePartial');
+    if (partial) partial.classList.remove('show');
+    var loading = document.getElementById('voiceLoadingOverlay');
+    if (loading) loading.classList.remove('show');
+
+    // 2. 重置语音按钮UI状态
+    var btn = document.getElementById('wxVoiceBtn');
+    if (btn) {
+      btn.classList.remove('pressed', 'cancelling');
+    }
+    var label = document.getElementById('voiceLabel');
+    if (label) label.textContent = '按住 说话';
+    var hint = document.getElementById('voiceHint');
+    if (hint) { hint.classList.remove('hidden-during-recording'); hint.textContent = '按下录音，松开 AI 识别'; }
+
+    // 3. 取消任何进行中的录音（避免后台还在录音/识别）
+    if (window.SenseVoiceService && typeof window.SenseVoiceService.cancelRecording === 'function') {
+      window.SenseVoiceService.cancelRecording();
+    }
+
+    // 4. 重置app.html中的录音状态变量（如果存在的话）
+    if (typeof window !== 'undefined') {
+      try {
+        // 这些内联变量定义在app.html的script块内（顶层let/const不在window），
+        // 尝试通过自定义事件通知app.html清理状态
+        var evt = new CustomEvent('voice-cleanup-requested');
+        document.dispatchEvent(evt);
+      } catch (e) { /* ignore */ }
+    }
+
+    _logVoice.log('cleanupVoiceUI 执行完毕，悬浮窗已清理');
+  } catch (e) {
+    _logVoice.error('cleanupVoiceUI 异常:', e.message || e);
+  }
+}
+
+/**
+ * 注册语音UI清理钩子：在页面滚动、设置打开时自动清理悬浮窗
+ */
+function registerVoiceUICleanupHooks() {
+  // 钩子1: 页面水平滚动 -> 如果离开首页（index!==0），清理语音UI
+  var pageRenderTimer = null;
+  var wrapper = document.getElementById('pagesWrapper');
+  if (wrapper) {
+    wrapper.addEventListener('scroll', function () {
+      try {
+        var idx = Math.round(wrapper.scrollLeft / wrapper.offsetWidth);
+        if (idx !== 0) {
+          // 离开首页（AI/手动页面），清理悬浮窗
+          cleanupVoiceUI();
+        }
+        // 切到记录页/统计页时重新渲染，保证新账目和日期切换后即时刷新
+        if (pageRenderTimer) clearTimeout(pageRenderTimer);
+        pageRenderTimer = setTimeout(function () {
+          if (idx === 1) renderRecords();
+          else if (idx === 2) renderStats();
+        }, 120);
+      } catch (e) { /* ignore */ }
+    }, { passive: true });
+  }
+
+  // 钩子2: 设置面板打开时清理
+  var settingsOverlay = document.getElementById('settingsOverlay');
+  if (settingsOverlay) {
+    // MutationObserver 监听 open class 变化
+    try {
+      var observer = new MutationObserver(function (mutations) {
+        mutations.forEach(function (m) {
+          if (m.target.classList && m.target.classList.contains('open')) {
+            cleanupVoiceUI();
+          }
+        });
+      });
+      observer.observe(settingsOverlay, { attributes: true, attributeFilter: ['class'] });
+      _logApp.log('设置面板清理钩子已注册');
+    } catch (e) {
+      // MutationObserver 不可用时降级为轮询（极端情况）
+      _logApp.warn('MutationObserver 不可用，跳过设置面板清理钩子');
+    }
+  }
+
+  // 钩子3: 监听voice-cleanup-requested事件（供app.js内部触发app.html状态清理）
+  document.addEventListener('voice-cleanup-requested', function () {
+    // 由 app.html 中的脚本监听，重置其内部的 voicePressed / voiceCancelling
   });
-  document.getElementById('apiKeyInput').addEventListener('change', (e) => {
-    window.Database.setSetting('llm_api_key', e.target.value);
-  });
-  document.getElementById('apiUrlInput').addEventListener('change', (e) => {
-    window.Database.setSetting('llm_api_endpoint', e.target.value);
-  });
+
+  _logApp.log('语音UI清理钩子已注册完成');
+}
+
+/**
+ * 切换手动/AI记账模式时清空输入框内容
+ * 【关键修复】当从AI模式切回手动模式时，必须调用cleanupVoiceUI()
+ *             确保录音中的悬浮窗不会残留到手动模式屏幕上
+ * @param {boolean} toAI 是否切换到AI模式
+ */
+function clearAccountingForm(toAI) {
+  if (toAI) {
+    // 切换到AI模式：清空手动记账输入
+    const manualAmount = document.querySelector('#manualArea input[type="number"]');
+    const manualNote = document.querySelector('#manualArea textarea');
+    if (manualAmount) manualAmount.value = '';
+    if (manualNote) manualNote.value = '';
+    appManualDate = new Date();
+    const dateBtn = document.getElementById('manualDateBtn');
+    if (dateBtn) dateBtn.textContent = '📅 今天';
+  } else {
+    // ============================================================
+    // 【关键修复】切换到手动模式时，调用cleanupVoiceUI清理悬浮窗
+    // 否则用户在录音中切换模式，悬浮窗会残留
+    // ============================================================
+    cleanupVoiceUI();
+
+    // 切换到手动模式：清空AI识别结果
+    const aiResult = document.getElementById('aiResult');
+    if (aiResult) aiResult.style.display = 'none';
+    const aiActions = document.getElementById('aiActions');
+    if (aiActions) aiActions.style.display = 'none';
+    const voiceBtn = document.getElementById('wxVoiceBtn');
+    if (voiceBtn) voiceBtn.style.display = 'flex';
+    const imageBtn = document.getElementById('aiImageBtn');
+    if (imageBtn) imageBtn.style.display = 'flex';
+    const imagePreviewWrap = document.getElementById('aiImagePreviewWrap');
+    if (imagePreviewWrap) imagePreviewWrap.style.display = 'none';
+    const imageInput = document.getElementById('aiImageInput');
+    if (imageInput) imageInput.value = '';
+    const voiceHint = document.getElementById('voiceHint');
+    if (voiceHint) voiceHint.textContent = '按下录音，松开 AI 识别';
+    const voiceLabel = document.getElementById('voiceLabel');
+    if (voiceLabel) voiceLabel.textContent = '按住 说话';
+  }
 }
 
 // ==================== 工具函数 ====================
@@ -769,7 +1370,6 @@ if (document.readyState === 'loading') {
 window.renderHome = renderHome;
 window.renderRecords = renderRecords;
 window.renderStats = renderStats;
-window.toggleAIMode = toggleAIMode;
 window.toggleDarkMode = toggleDarkMode;
 window.selectTheme = selectTheme;
 window.shiftRecordDate = shiftRecordDate;
@@ -787,14 +1387,15 @@ window.pickStatsDate = pickStatsDate;
 // 原来的内联版本直接调用 inp.showPicker()，在 Android WebView 中可能
 // 抛异常或静默失败（无降级），导致点击日期按钮无反应。
 
-/** AI 结果卡片中选中的日期 */
-let aiSelectedDate = new Date();
+/** AI 结果卡片中选中的日期（使用 var 避免与 app.html 内联脚本块中的同名变量冲突） */
+var aiSelectedDate = new Date();
 
 /**
  * 弹出日期选择器，选择 AI 记账结果的日期
  * 使用 showDatePicker 统一组件，兼容 Android WebView
  */
 function pickAIDate() {
+  _logApp.log('👉 用户点击：选择AI记账日期');
   showDatePicker(aiSelectedDate, function(dt) {
     aiSelectedDate = dt;
     const picker = document.getElementById('aiDatePicker');
@@ -833,234 +1434,173 @@ function getCategoryIdByName(catName, type) {
 }
 window.getCategoryIdByName = getCategoryIdByName;
 
-// ==================== 阶段五：SenseVoice 模型下载管理 ====================
-//
-// 在应用启动时检测 SenseVoice 语音识别模型是否已下载到本地（IndexedDB）。
-// 如果未下载，显示下载进度条遮罩，从国内镜像（ModelScope/hf-mirror.com）下载模型文件。
-// 下载完成后自动隐藏遮罩，进入应用主界面。
-//
-// 模型文件清单（sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17）：
-//   - model.int8.onnx  (~220MB，int8 量化版模型)
-//   - tokens.txt       (~309KB，词表文件)
-//
-// 国内镜像源（不需要科学上网）：
-//   1. ModelScope 魔搭社区（推荐）
-//   2. HuggingFace 国内镜像（hf-mirror.com）
+// ==================== 数据管理功能 ====================
 
-/** 模型下载是否已被用户跳过（避免反复弹出） */
-let modelDownloadSkipped = false;
+/** 将字节数组转为 base64（分块处理，避免大文件超出调用栈） */
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + chunkSize, bytes.length)));
+  }
+  return btoa(binary);
+}
 
 /**
- * 启动时检查并下载模型
- * - Web Speech API 模式：直接跳过（无需模型）
- * - SenseVoice 模式：检查模型是否已安装，未安装则下载
+ * 导出数据到文件（触发浏览器下载）
+ * 支持 JSON 和 CSV 两种格式
+ * @param {string} format 'json' 或 'csv'
  */
-async function checkAndDownloadModelOnStartup() {
-  // Web Speech API 模式：无需下载模型，直接进入应用
-  if (window.ModelManager && window.ModelManager.getEngineMode &&
-      window.ModelManager.getEngineMode() === 'web_speech') {
-    console.log('[App] Web Speech API 模式，跳过模型下载');
-    hideModelDownloadOverlay();
-    return;
-  }
-
-  // 检查 ModelManager 是否加载
-  if (!window.ModelManager) {
-    console.warn('[App] ModelManager 未加载，跳过模型下载检测');
-    return;
-  }
-
-  // 检查遮罩元素是否存在
-  const overlay = document.getElementById('modelDownloadOverlay');
-  if (!overlay) {
-    console.warn('[App] 未找到模型下载遮罩元素，跳过');
-    return;
-  }
-
+function exportDataToFile(format) {
+  _logApp.log('👉 用户点击：导出数据，格式='+format);
   try {
-    console.log('[App] 检查 SenseVoice 模型安装状态...');
-    const installed = await window.ModelManager.isModelInstalled();
+    var content = '';
+    var filename = '';
+    var mimeType = '';
 
-    if (installed) {
-      console.log('[App] 模型已就绪，无需下载');
-      hideModelDownloadOverlay();
+    if (format === 'csv') {
+      content = window.Database.exportTransactionsCSV();
+      filename = '记账数据_' + formatDateYYYYMMDD(new Date()) + '.csv';
+      mimeType = 'text/csv;charset=utf-8';
+    } else {
+      content = window.Database.exportAllData();
+      filename = '记账数据备份_' + formatDateYYYYMMDD(new Date()) + '.json';
+      mimeType = 'application/json;charset=utf-8';
+    }
+
+    if (!content) {
+      _logApp.warn('导出内容为空');
+      showToast('暂无数据可导出');
       return;
     }
 
-    console.log('[App] 检测到模型未安装，开始下载...');
-    showModelDownloadOverlay();
-    await startModelDownload();
-  } catch (err) {
-    console.error('[App] 模型下载检测失败:', err);
-    hideModelDownloadOverlay();
-  }
-}
-
-/**
- * 显示模型下载遮罩
- */
-function showModelDownloadOverlay() {
-  const overlay = document.getElementById('modelDownloadOverlay');
-  if (overlay) overlay.classList.add('show');
-
-  // 重置 UI 状态
-  const fill = document.getElementById('modelProgressFill');
-  const percent = document.getElementById('modelProgressPercent');
-  const size = document.getElementById('modelProgressSize');
-  const status = document.getElementById('modelStatusText');
-  const fileInfo = document.getElementById('modelFileInfo');
-  const retryBtn = document.getElementById('modelRetryBtn');
-
-  if (fill) fill.style.width = '0%';
-  if (percent) percent.textContent = '0%';
-  if (size) size.textContent = '0 MB';
-  if (status) status.textContent = '正在检查模型...';
-  if (fileInfo) fileInfo.textContent = '';
-  if (retryBtn) retryBtn.classList.remove('show');
-}
-
-/**
- * 隐藏模型下载遮罩
- */
-function hideModelDownloadOverlay() {
-  const overlay = document.getElementById('modelDownloadOverlay');
-  if (overlay) overlay.classList.remove('show');
-}
-
-/**
- * 格式化文件大小显示
- * @param {number} bytes 字节数
- * @returns {string} 格式化后的字符串
- */
-function formatModelSize(bytes) {
-  if (!bytes || bytes <= 0) return '0 MB';
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
-  if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB';
-  return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB';
-}
-
-/**
- * 开始下载模型（带进度回调）
- * 此函数由遮罩中的「重试下载」按钮或启动检测逻辑调用
- */
-async function startModelDownload() {
-  if (!window.ModelManager) {
-    alert('模型管理器未加载，无法下载');
-    return;
-  }
-
-  // 隐藏重试按钮（下载进行中不显示）
-  const retryBtn = document.getElementById('modelRetryBtn');
-  if (retryBtn) retryBtn.classList.remove('show');
-
-  // 更新状态文本
-  const status = document.getElementById('modelStatusText');
-  if (status) status.textContent = '开始下载...';
-
-  try {
-    const success = await window.ModelManager.downloadModel(function(info) {
-      updateModelDownloadUI(info);
-    });
-
-    if (success) {
-      // 下载完成，隐藏遮罩
-      const statusEl = document.getElementById('modelStatusText');
-      if (statusEl) statusEl.textContent = '✅ 模型下载完成';
-      setTimeout(() => {
-        hideModelDownloadOverlay();
-      }, 800);
+    _logApp.log('  导出文件: '+filename+', 大小='+content.length+' 字符');
+    // 关键修复：Capacitor Android WebView 不支持 <a download> 的 blob: URL
+    // 改用 data: URI（base64 编码），原生端 DownloadListener 可解析并保存文件
+    // 原来用 URL.createObjectURL(blob) 在 Android 上无法触发文件保存
+    // 转为 base64（分块转换，兼容较长的备份文件）
+    var bytes;
+    if (typeof TextEncoder !== 'undefined') {
+      bytes = new TextEncoder().encode(content);
     } else {
-      // 下载失败，显示重试按钮
-      const statusEl = document.getElementById('modelStatusText');
-      if (statusEl) statusEl.textContent = '❌ 下载失败，请检查网络后重试';
-      if (retryBtn) retryBtn.classList.add('show');
+      var byteString = unescape(encodeURIComponent(content));
+      bytes = new Uint8Array(byteString.length);
+      for (var i = 0; i < byteString.length; i++) {
+        bytes[i] = byteString.charCodeAt(i);
+      }
     }
+    var base64 = bytesToBase64(bytes);
+    var dataUri = 'data:' + mimeType + ';base64,' + base64;
+
+    // 创建下载链接（data: URI 可被 DownloadListener 拦截）
+    var a = document.createElement('a');
+    a.href = dataUri;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+
+    _logApp.log('✅ 导出完成');
+    showToast('✅ 导出成功，文件已保存到下载目录');
   } catch (err) {
-    console.error('[App] 模型下载异常:', err);
-    const statusEl = document.getElementById('modelStatusText');
-    if (statusEl) statusEl.textContent = '❌ 下载失败：' + (err.message || '未知错误');
-    if (retryBtn) retryBtn.classList.add('show');
+    _logApp.error('导出失败:', err.message || err);
+    showToast('❌ 导出失败：' + err.message);
   }
 }
 
 /**
- * 根据下载进度信息更新 UI
- * @param {Object} info 下载进度信息
+ * 导入数据（通过文件选择）
  */
-function updateModelDownloadUI(info) {
-  const fill = document.getElementById('modelProgressFill');
-  const percent = document.getElementById('modelProgressPercent');
-  const size = document.getElementById('modelProgressSize');
-  const status = document.getElementById('modelStatusText');
-  const fileInfo = document.getElementById('modelFileInfo');
+function importDataFromFile() {
+  _logApp.log('👉 用户点击：导入数据（打开文件选择器）');
+  var input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.json,application/json,text/json';
+  input.style.display = 'none';
 
-  const overallPercent = info.overallPercent || 0;
-  const percentText = Math.round(overallPercent * 100) + '%';
+  input.onchange = function(e) {
+    var file = e.target.files[0];
+    if (!file) return;
+    _logApp.log('  已选文件: '+file.name+' 大小='+file.size);
 
-  // 更新进度条
-  if (fill) fill.style.width = (overallPercent * 100) + '%';
-  if (percent) percent.textContent = percentText;
+    var reader = new FileReader();
+    reader.onload = function(evt) {
+      try {
+        _logApp.log('  文件读取完成，调用 Database.importData...');
+        var result = window.Database.importData(evt.target.result);
+        _logApp.log('  导入结果: success='+result.success+' msg='+result.message);
+        if (result.success) {
+          showToast('✅ ' + result.message);
+          renderHome();
+          renderRecords();
+          renderStats();
+        } else {
+          showToast('❌ ' + result.message);
+        }
+      } catch (err) {
+        _logApp.error('  导入异常:', err.message||err);
+        showToast('❌ 导入失败：' + err.message);
+      }
+    };
+    reader.readAsText(file);
+    document.body.removeChild(input);
+  };
 
-  // 更新已下载大小
-  if (size) {
-    const received = info.received || 0;
-    const total = info.total || 0;
-    if (total > 0) {
-      size.textContent = formatModelSize(received) + ' / ' + formatModelSize(total);
-    } else {
-      size.textContent = formatModelSize(received);
-    }
-  }
+  document.body.appendChild(input);
+  input.click();
+}
 
-  // 更新状态文本
-  if (status) {
-    switch (info.status) {
-      case 'downloading':
-        status.textContent = info.message || '正在下载...';
-        break;
-      case 'saving':
-        status.textContent = info.message || '正在保存到本地...';
-        break;
-      case 'skipping':
-        status.textContent = info.message || '跳过已下载的文件';
-        break;
-      case 'done':
-        status.textContent = '✅ 模型下载完成';
-        break;
-      case 'error':
-        status.textContent = '❌ ' + (info.message || '下载失败');
-        break;
-      default:
-        if (info.message) status.textContent = info.message;
-    }
-  }
+/**
+ * 清除所有账单数据（二次确认）
+ */
+function clearAllDataConfirm() {
+  _logApp.log('👉 用户点击：清空所有账单数据');
+  if (!confirm('确定要清除所有账单数据吗？\n此操作不可恢复！')) return;
+  if (!confirm('再次确认：这将删除所有账单记录和预算，确定继续？')) return;
 
-  // 更新文件信息
-  if (fileInfo && info.file) {
-    fileInfo.textContent = '当前文件: ' + info.file + ' (' + (info.fileIndex + 1) + '/' + info.fileTotal + ')';
-  }
-
-  // 下载速度（如果有的话）
-  if (status && info.speed && info.status === 'downloading') {
-    status.textContent = (info.message || '正在下载...') + ' · ' + info.speed.toFixed(2) + ' MB/s';
+  var success = window.Database.clearAllTransactions();
+  if (success) {
+    _logApp.log('✅ 所有账单已清空');
+    showToast('✅ 已清除所有账单');
+    renderHome();
+    renderRecords();
+    renderStats();
+  } else {
+    _logApp.error('清空账单失败');
+    showToast('❌ 清除失败');
   }
 }
 
 /**
- * 跳过模型下载（用户选择先用手动记账）
- * 此函数由遮罩中的「暂不下载」按钮调用
+ * 重置所有数据（恢复出厂设置）
  */
-function skipModelDownload() {
-  modelDownloadSkipped = true;
-  hideModelDownloadOverlay();
-  console.log('[App] 用户已跳过模型下载，可使用手动记账功能');
-  // 显示提示（如果 showToast 可用）
-  if (typeof window.showToast === 'function') {
-    window.showToast('已跳过模型下载，可使用手动记账');
+function resetAllDataConfirm() {
+  _logApp.log('👉 用户点击：恢复出厂设置');
+  if (!confirm('确定要重置所有数据吗？\n这将删除所有账单、预算和自定义分类！')) return;
+  if (!confirm('⚠️ 此操作不可恢复！\n确定要恢复到初始状态吗？')) return;
+
+  var success = window.Database.resetAllData();
+  if (success) {
+    _logApp.log('✅ 已恢复出厂设置，1.5秒后刷新页面');
+    showToast('✅ 已重置，即将刷新...');
+    setTimeout(function() {
+      location.reload();
+    }, 1500);
+  } else {
+    _logApp.error('重置失败');
+    showToast('❌ 重置失败');
   }
 }
 
 // 暴露到 window 供 HTML 内联事件调用
-window.startModelDownload = startModelDownload;
-window.skipModelDownload = skipModelDownload;
-window.checkAndDownloadModelOnStartup = checkAndDownloadModelOnStartup;
+window.exportDataToFile = exportDataToFile;
+window.importDataFromFile = importDataFromFile;
+window.clearAllDataConfirm = clearAllDataConfirm;
+window.resetAllDataConfirm = resetAllDataConfirm;
+window.clearAccountingForm = clearAccountingForm;
+window.checkAIReady = checkAIReady;
+window.tryEnterAIMode = tryEnterAIMode;
+window.saveAllSettingsInputs = saveAllSettingsInputs;
+window.applySettings = applySettings;
+// 【关键修复】暴露语音UI清理函数，供app.html内联脚本在多处调用
+window.cleanupVoiceUI = cleanupVoiceUI;
